@@ -1,7 +1,3 @@
-// Unit tests for the `test` verb core (lib/testrun.mts, Plan 33): the pin
-// split, the pin-BEFORE-push gap abort, the non-TTY read-only guarantee, and
-// the client-side diff — all against a stubbed McpClient + a seeded capture,
-// no HTTP, no TTY.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -64,7 +60,6 @@ describe("runTest (non-TTY)", () => {
     requestTimeoutMs: 30_000, dataTables: true, liveMirror: true, backupLimit: 20, host: "http://x", apiKey: "k", authMode: "credentials",
   });
 
-  /** Seed a pulled workflow folder + a capture; return its dir. */
   function seed(root: string, jsCode = "return [{json:{x:1}}];\n"): string {
     const dir = path.join(root, "t");
     mkdirSync(path.join(dir, "code"), { recursive: true });
@@ -76,7 +71,6 @@ describe("runTest (non-TTY)", () => {
     return dir;
   }
 
-  /** Same folder, but the pins come from a SYNTHETIC scenario (authored fill). */
   function seedScenario(root: string): string {
     const dir = seed(root);
     mkdirSync(path.join(dir, "scenarios"), { recursive: true });
@@ -87,7 +81,6 @@ describe("runTest (non-TTY)", () => {
     return dir;
   }
 
-  /** A stub McpClient scripting the test_workflow flow; records every tool call. */
   function stub(remote: Workflow, ranData: Record<string, unknown>, opts: { status?: string } = {}) {
     const calls: string[] = [];
     const mcp = {
@@ -112,14 +105,13 @@ describe("runTest (non-TTY)", () => {
     assert.deepEqual(report.pinned, ["Hook"]);
     assert.equal(report.tested, "draft as-is");
     assert.equal(report.diffs.find((d) => d.node === "Compute")?.equal, true);
-    // never mutated: no update_workflow / publish / restore among the calls
     assert.ok(!calls.some((c) => /update_workflow|publish|restore/.test(c)), "non-TTY test issued no writes: " + calls.join(","));
   });
 
   it("local differs from the draft: still read-only, flags it in the report", async () => {
     tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-testrun-"));
-    const dir = seed(tmp, "return [{json:{x:999}}];\n"); // local edit not on the draft
-    const remote = wf(); // draft still has the old code
+    const dir = seed(tmp, "return [{json:{x:999}}];\n");
+    const remote = wf();
     const { mcp, calls } = stub(remote, { Compute: runData([{ x: 1 }]) });
     const { log } = capturingLog();
     const report = await runTest(mcp, config(tmp), dir, "wf1", { ref: "301", source: "capture" }, log);
@@ -131,7 +123,7 @@ describe("runTest (non-TTY)", () => {
   it("divergence is reported and ok=false", async () => {
     tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-testrun-"));
     const dir = seed(tmp);
-    const { mcp } = stub(wf(), { Compute: runData([{ x: 42 }]) }); // instance produced something else
+    const { mcp } = stub(wf(), { Compute: runData([{ x: 42 }]) });
     const { log } = capturingLog();
     const report = await runTest(mcp, config(tmp), dir, "wf1", { ref: "301", source: "capture" }, log);
     assert.equal(report.ok, false);
@@ -163,7 +155,6 @@ describe("runTest (non-TTY)", () => {
     assert.ok(!calls.includes("test_workflow"), "aborted before any run: " + calls.join(","));
   });
 
-  // --- Plan 66: what the run MOVED, not just that it finished ----------------
   it("reports item coverage over the unpinned nodes — pinned ones are input, not evidence", async () => {
     tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-testrun-"));
     const dir = seed(tmp);
@@ -178,8 +169,6 @@ describe("runTest (non-TTY)", () => {
   it("counts a node that emitted on its SECOND output as having emitted", async () => {
     tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-testrun-"));
     const dir = seed(tmp);
-    // main[0] empty, main[1] carries the items — reading output 0 only would
-    // report this node as silent, which is the truncation Plan 66 is about.
     const { mcp } = stub(wf(), { Compute: [{ data: { main: [[], [{ json: { x: 1 } }]] } }] });
     const { log } = capturingLog();
     const report = await runTest(mcp, config(tmp), dir, "wf1", { ref: "301", source: "capture" }, log);
@@ -189,7 +178,7 @@ describe("runTest (non-TTY)", () => {
   it("a synthetic-pin run where NOTHING emitted is not ok — n8n calls it success, we don't", async () => {
     tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-testrun-"));
     const dir = seedScenario(tmp);
-    const { mcp } = stub(wf(), { Compute: runData([]) }); // ran, emitted nothing
+    const { mcp } = stub(wf(), { Compute: runData([]) });
     const { log, lines } = capturingLog();
     const report = await runTest(mcp, config(tmp), dir, "wf1", { ref: "mock", source: "scenario" }, log);
     assert.equal(report.syntheticPins, true, "synthetic pins normally make any successful run ok");
@@ -225,10 +214,6 @@ describe("runTest (non-TTY)", () => {
   });
 });
 
-// --- Plan 64 task 3b: the static tier ----------------------------------------
-// A bare `test` grades the instance's DRAFT and executes nothing. The old
-// latest-capture fallback is gone: it made the bare verb run for real, steered
-// by a gitignored directory.
 describe("runStaticTest", () => {
   const codeNode = (name: string, jsCode: string) => ({ id: `c-${name}`, name, type: "n8n-nodes-base.code", parameters: { jsCode } });
   const staticStub = (nodes: unknown[]) => {

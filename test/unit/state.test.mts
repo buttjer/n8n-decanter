@@ -1,6 +1,3 @@
-// Unit tests for .decanter.json state handling (lib/state.mts) — in
-// particular the corrupt-state behavior: one broken folder must not take
-// down commands for every other workflow.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -92,11 +89,6 @@ describe("findWorkflowDir", () => {
     assert.equal(findWorkflowDir(root, "wf-missing", log), null);
   });
 
-  // Plan 61 D6: the folder slug is STICKY — set from the name at first pull and
-  // never re-derived, so a remote rename leaves the folder where it was. The id
-  // in `.decanter.json` is the identity; the slug is just a label. S7 adopts
-  // workflows someone else renamed, so pin the mechanism offline and let the
-  // round grade only whether the agent explains the mismatch it sees.
   it("finds a workflow by id even when its folder slug no longer matches the name", () => {
     const root = path.join(TMP, "sticky");
     const dir = workflowDir("sticky/old-report-name", JSON.stringify({ workflowId: "wf-renamed", name: "Brand New Name", nodes: {} }));
@@ -124,12 +116,10 @@ describe("listWorkflowRefs", () => {
 
   it("prefers the cached .decanter.json name over workflow.json and the folder (Plan 27)", () => {
     const root = path.join(TMP, "namerefs");
-    // folder is a kebab slug; state caches the display name; workflow.json lags
     const dir = workflowDir("namerefs/order-sync", JSON.stringify({ workflowId: "wfN", name: "Order Sync v2", nodes: {} }));
     writeFileSync(path.join(dir, "workflow.json"), JSON.stringify({ name: "Order Sync (stale)" }));
     const [ref] = listWorkflowRefs(root);
     assert.equal(ref.name, "Order Sync v2", "display name comes from state.name");
-    // resolvable by cached name and by folder slug, not by the stale workflow.json name
     assert.deepEqual(ref.names, ["Order Sync v2", "order-sync"]);
     assert.equal(matchWorkflowRef(listWorkflowRefs(root), "order-sync")?.id, "wfN");
     assert.equal(matchWorkflowRef(listWorkflowRefs(root), "Order Sync v2")?.id, "wfN");
@@ -168,7 +158,7 @@ describe("matchWorkflowRef", () => {
 
   it("matches an exact name case-insensitively, beating a same-tier prefix", () => {
     const withBill = [...candidates, { id: "wf4", names: ["Bill"] }];
-    assert.equal(matchWorkflowRef(withBill, "BILL")?.id, "wf4"); // exact "Bill", not prefix of "Billing"
+    assert.equal(matchWorkflowRef(withBill, "BILL")?.id, "wf4");
     assert.equal(matchWorkflowRef(candidates, "billing")?.id, "wf3");
   });
 
@@ -199,9 +189,9 @@ describe("nodeFileContextDir", () => {
     mkdirSync(path.join(wf, "code"), { recursive: true });
     writeFileSync(path.join(wf, "workflow.json"), "{}");
     const inCode = path.join(wf, "code", "a.js");
-    assert.equal(nodeFileContextDir(inCode), wf); // .decanter.json one level above code/
+    assert.equal(nodeFileContextDir(inCode), wf);
     assert.equal(nodeFileContextDir(inCode, "workflow.json"), wf);
-    assert.equal(nodeFileContextDir(path.join(wf, "b.js")), wf); // sibling marker
+    assert.equal(nodeFileContextDir(path.join(wf, "b.js")), wf);
     assert.equal(nodeFileContextDir(path.join(TMP, "nowhere", "c.js")), null);
   });
 });
@@ -224,11 +214,9 @@ describe("renameNodeFilePair", () => {
     const dir = path.join(TMP, "pair2");
     mkdirSync(path.join(dir, "code"), { recursive: true });
     writeFileSync(path.join(dir, "code/a.js"), "js source");
-    // ext .ts differs from the current .js → the source must stay in place
     assert.equal(renameNodeFilePair(dir, "code/a.js", "b", ".ts", log), "code/b.ts");
     assert.ok(existsSync(path.join(dir, "code/a.js")));
     assert.ok(!existsSync(path.join(dir, "code/b.ts")));
-    // occupied target → rename skipped, target content preserved
     writeFileSync(path.join(dir, "code/c.js"), "target");
     assert.equal(renameNodeFilePair(dir, "code/a.js", "c", ".js", log), "code/c.js");
     assert.equal(readFileSync(path.join(dir, "code/c.js"), "utf8"), "target");
@@ -241,7 +229,7 @@ describe("listWorkflowDirs", () => {
     const root = path.join(TMP, "tree");
     const a = workflowDir("tree/group/A", JSON.stringify({ workflowId: "a", nodes: {} }));
     const b = workflowDir("tree/B", JSON.stringify({ workflowId: "b", nodes: {} }));
-    workflowDir("tree/B/code-sub", JSON.stringify({ workflowId: "inner", nodes: {} })); // below a workflow folder: invisible
+    workflowDir("tree/B/code-sub", JSON.stringify({ workflowId: "inner", nodes: {} }));
     workflowDir("tree/node_modules/dep", JSON.stringify({ workflowId: "dep", nodes: {} }));
     assert.deepEqual(listWorkflowDirs(root), [b, a].sort());
   });
@@ -264,10 +252,10 @@ describe("dirtyJsFiles", () => {
       workflowId: "wf1",
       nodes: {
         a: { file: "code/clean.js", lastPushedHash: sha256(clean) },
-        b: { file: "code/edited.js", lastPushedHash: sha256(clean) }, // remote-baseline differs from disk
-        c: { file: "code/typed.ts", lastPushedHash: sha256("whatever") }, // .ts never listed — pull won't touch it
-        d: { file: "code/missing.js", lastPushedHash: sha256(clean) }, // missing file — nothing to overwrite
-        e: { file: "code/unbaselined.js" }, // no lastPushedHash — no baseline to compare
+        b: { file: "code/edited.js", lastPushedHash: sha256(clean) },
+        c: { file: "code/typed.ts", lastPushedHash: sha256("whatever") },
+        d: { file: "code/missing.js", lastPushedHash: sha256(clean) },
+        e: { file: "code/unbaselined.js" },
       },
     }));
     writeFileSync(path.join(dir, "code", "unbaselined.js"), edited);

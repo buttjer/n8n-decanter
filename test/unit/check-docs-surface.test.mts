@@ -1,8 +1,3 @@
-// Unit tests for the docs-surface drift guardrail (scripts/check-docs-surface.mts,
-// Plan 40). Drives the checker's PURE functions over synthetic fixtures — a
-// verb with no page, an orphan page, a missing README/overview row, a verb-last
-// command, an unmapped namespace — asserting each is caught and that a clean
-// surface passes. No filesystem, no CLI subprocess: the fixtures ARE the input.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
@@ -21,10 +16,6 @@ import {
   scanVerbLast,
 } from "../../scripts/check-docs-surface.mts";
 
-// A synthetic CLI source covering every mapped case: 1:1 verbs (init/pull/push),
-// namespaces (scenario/backup/mcp/node), a shared-page verb (unpublish), and the
-// internal verbs (help/__complete). Kept consistent with the real NAMESPACE_PAGES
-// / SHARED_PAGES maps so the baseline is genuinely clean.
 const CLI_SOURCE = `
 const VERBS = new Set(["init", "pull", "push", "scenario", "backup", "mcp", "node", "publish", "unpublish", "help", "__complete"]);
 const NODE_VERBS = new Set(["run"]);
@@ -36,7 +27,6 @@ const REF_VERBS = new Set(["pull", "push"]);
 
 const model = buildVerbModel(CLI_SOURCE);
 
-// The docs/cli pages a clean surface must ship for this model.
 const CLEAN_PAGES = new Set([
   "overview.md",
   "init.md",
@@ -47,7 +37,7 @@ const CLEAN_PAGES = new Set([
   "mcp-connect.md",
   "mcp-serve.md",
   "node-run.md",
-  "publish.md", // publish + unpublish (shared)
+  "publish.md",
 ]);
 
 const CLEAN_README = `
@@ -106,7 +96,6 @@ describe("map consistency (check 0)", () => {
   });
 
   it("flags a declared namespace with no page mapping", () => {
-    // A CLI that grew a `template` namespace the map doesn't know about.
     const src = `
 const VERBS = new Set(["init", "template", "help"]);
 const TEMPLATE_VERBS = new Set(["scaffold"]);
@@ -164,7 +153,6 @@ describe("check 3 — verb → README ## Commands table", () => {
   });
 
   it("ignores verb mentions outside the ## Commands section", () => {
-    // `push` appears in a code span AFTER the section — must not count as a row.
     const readme = CLEAN_README.replace("| `push [workflow…]` | push |\n", "");
     assert.equal(checkVerbInReadme(model, readme).length, 1);
   });
@@ -183,11 +171,9 @@ describe("check 4 — verb → docs/cli/overview.md", () => {
   });
 
   it("does not match a longer verb as a prefix of another", () => {
-    // A model where one verb is a strict prefix of another token guards the
-    // word-boundary lookahead.
     const src = `const VERBS = new Set(["push", "pushx", "help"]);`;
     const m = buildVerbModel(src);
-    const overview = "n8n-decanter pushx <wf>\n"; // only pushx present
+    const overview = "n8n-decanter pushx <wf>\n";
     const v = checkVerbInOverview(m, overview);
     assert.equal(v.some((x) => /'push' is not listed/.test(x.message)), true);
     assert.equal(v.some((x) => /'pushx' is not listed/.test(x.message)), false);
@@ -201,7 +187,7 @@ describe("check 5 — verb-last command scan", () => {
     const v = run("docs/cli/x.md", "`n8n-decanter <workflow> push`");
     assert.equal(v.length, 1);
     assert.match(v[0].message, /verb-last/);
-    assert.match(v[0].message, /n8n-decanter push workflow/); // suggested verb-first form
+    assert.match(v[0].message, /n8n-decanter push workflow/);
   });
 
   it("flags a real slug before a verb", () => {
@@ -213,8 +199,6 @@ describe("check 5 — verb-last command scan", () => {
   });
 
   it("passes verb-first even when the ref is itself named like a verb", () => {
-    // `n8n-decanter push pull` — push on a workflow named "pull"; both are
-    // verbs, but tok1 leads so it is valid verb-first grammar.
     assert.deepEqual(run("docs/cli/x.md", "n8n-decanter push pull"), []);
   });
 
@@ -223,8 +207,6 @@ describe("check 5 — verb-last command scan", () => {
   });
 
   it("passes a namespaced sub-verb that shares a name with a top-level verb", () => {
-    // `backup list`: tok2 `list` is only a sub-verb here (not in this model's
-    // VERBS), and even if it were, tok1 `backup` is a verb → OK.
     assert.deepEqual(run("docs/cli/x.md", "n8n-decanter backup list"), []);
   });
 
@@ -239,14 +221,12 @@ describe("check 5 — verb-last command scan", () => {
 
   it("respects the exemption allowlist by file + token pair", () => {
     const text = "Verb-last (`n8n-decanter wf123 push`) errors.";
-    assert.deepEqual(run("docs/cli/overview.md", text), []); // exempt file
-    assert.equal(run("docs/cli/other.md", text).length, 1); // same text, non-exempt file
+    assert.deepEqual(run("docs/cli/overview.md", text), []);
+    assert.equal(run("docs/cli/other.md", text).length, 1);
   });
 });
 
 describe("check 6 — deploy-base leakage in docs links", () => {
-  // Mirrors the real website/astro.config.mjs shape closely enough to prove the
-  // parser, including the `?? "…"` defaults it keys on.
   const ASTRO_CONFIG = `
 const site = process.env.SITE_URL ?? "https://buttjer.github.io";
 const base = process.env.SITE_BASE ?? "/n8n-decanter";
@@ -262,7 +242,7 @@ const base = process.env.SITE_BASE ?? "/n8n-decanter";
     const v = run("see [push](/n8n-decanter/docs/cli/push/)");
     assert.equal(v.length, 1);
     assert.match(v[0].message, /hardcodes the deploy base/);
-    assert.match(v[0].message, /'\/docs\/cli\/push\/'/); // suggests the stripped form
+    assert.match(v[0].message, /'\/docs\/cli\/push\/'/);
   });
 
   it("flags a link that hardcodes the deploy host", () => {
@@ -285,8 +265,6 @@ const base = process.env.SITE_BASE ?? "/n8n-decanter";
   });
 
   it("does not flag a base-like prefix that is only a path segment", () => {
-    // `/n8n-decanter-notes/` starts with the base STRING but is a different
-    // path; only the exact segment counts.
     assert.deepEqual(run("[x](/n8n-decanter-notes/faq/)"), []);
   });
 
@@ -309,15 +287,13 @@ const base = process.env.SITE_BASE ?? "/n8n-decanter";
     DOC_LINK_EXEMPT.add(exempt);
     try {
       assert.deepEqual(run(text, "docs/exempt.md"), []);
-      assert.equal(run(text, "docs/other.md").length, 1); // same href, non-exempt file
+      assert.equal(run(text, "docs/other.md").length, 1);
     } finally {
       DOC_LINK_EXEMPT.delete(exempt);
     }
   });
 
   it("FAILS rather than silently skipping when the config cannot be parsed", () => {
-    // The whole point: a renamed config variable must turn the check red, not
-    // quietly stop scanning — a scan that stopped looks exactly like a pass.
     assert.equal(parseSiteConfig("const site = SOMETHING_ELSE;"), null);
     const v = scanDocLinks([{ file: "docs/x.md", text: "[x](/n8n-decanter/a/)" }], null);
     assert.equal(v.length, 1);

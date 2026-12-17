@@ -1,11 +1,3 @@
-// Plan 43 — the "one surface" parity invariant. The globals declared in the
-// shipped `n8n-globals.d.ts` (the authoring contract) and the globals
-// `buildGlobals` actually provides to `node run` must be the SAME set: every
-// declared global is either emulated, pinnable from the fixture, or a friendly
-// signpost to `test` — nothing declared may fall through to a bare
-// ReferenceError, and `run` may not provide a global the `.d.ts` doesn't
-// declare. This test also pins the emulation of `$jmespath` and the friendly
-// boundary for instance-scoped globals.
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -14,7 +6,6 @@ import { buildGlobals } from "../../lib/run.mts";
 
 const ROOT = path.resolve(import.meta.dirname, "..", "..");
 
-/** The value-level globals the shipped .d.ts declares (const/function/class). */
 function declaredGlobals(): Set<string> {
   const dts = readFileSync(path.join(ROOT, "n8n-globals.d.ts"), "utf8");
   const names = new Set<string>();
@@ -26,8 +17,8 @@ describe("n8n globals surface (Plan 43 parity)", () => {
   it("declared .d.ts globals == the keys buildGlobals provides (two-way closure)", async () => {
     const declared = declaredGlobals();
     const provided = new Set(Object.keys(await buildGlobals({})));
-    const missing = [...declared].filter((n) => !provided.has(n)); // declared but would ReferenceError
-    const undeclared = [...provided].filter((n) => !declared.has(n)); // provided but never authored
+    const missing = [...declared].filter((n) => !provided.has(n));
+    const undeclared = [...provided].filter((n) => !declared.has(n));
     assert.deepEqual(missing, [], `declared globals with no buildGlobals entry (would ReferenceError): ${missing.join(", ")}`);
     assert.deepEqual(undeclared, [], `buildGlobals provides globals the .d.ts doesn't declare: ${undeclared.join(", ")}`);
     assert.ok(declared.size > 20, "sanity: the .d.ts declares a real surface");
@@ -54,34 +45,22 @@ describe("n8n globals surface (Plan 43 parity)", () => {
     assert.deepEqual((g.$items as (n?: string) => Array<{ json: unknown }>)().map((i) => i.json), [{ seed: 1 }], "$items() with no name = current input");
   });
 
-  // Plan 63 task 5. A fixture pins ONE items array per node, so there is no
-  // honest answer for a second branch — and the old code accepted the argument
-  // and returned output 0 anyway. That is WRONG data, not missing data: a node
-  // reading an IF's false branch got the true branch's items and looked correct,
-  // while `n8n-globals.d.ts` declared the parameter and the docs called these
-  // calls fully covered. Signposting is the same pattern `$vars`/`$secrets` use.
   it("a branch index other than 0 signposts instead of silently returning output 0", async () => {
     const g = await buildGlobals({ input: [{ json: { seed: 1 } }], nodes: { Fetch: [{ json: { id: 7 } }] } });
     const node = (g.$ as (n: string) => { all: (b?: number) => unknown[] })("Fetch");
     const items = g.$items as (n?: string, o?: number) => unknown[];
     const input = g.$input as { all: (b?: number) => unknown[] };
 
-    // branch 0 (and the bare call) stay emulated — this is the common case
     assert.equal(node.all().length, 1);
     assert.equal(node.all(0).length, 1);
     assert.equal(items("Fetch", 0).length, 1);
     assert.equal(input.all(0).length, 1);
 
-    // an output the fixture does NOT pin still refuses, names the call, says how
-    // many outputs it has, and points at the two ways out
     assert.throws(() => node.all(1), /\$\("Fetch"\)\.all\(1\) asks for output 1.*supplies 1 output\(s\).*PER OUTPUT.*n8n-decanter test/s);
     assert.throws(() => items("Fetch", 1), /\$\("Fetch"\)\.all\(1\) asks for output 1/s);
     assert.throws(() => input.all(2), /\$input\.all\(2\) asks for output 2/s);
   });
 
-  // Plan 66 task 4: the refusal above is right only while the fixture cannot
-  // express the branch. A per-output entry can, so it is answered — the honest
-  // fix for a node that reads an IF's false branch or an error output.
   it("a per-output fixture entry makes the branch readable", async () => {
     const g = await buildGlobals({
       input: [[{ json: { from: "input 0" } }], [{ json: { from: "input 1" } }]],
@@ -94,12 +73,9 @@ describe("n8n globals surface (Plan 43 parity)", () => {
     assert.deepEqual(node.all(0).map((i) => i.json.side), ["true"]);
     assert.deepEqual(node.all(1).map((i) => i.json.side), ["false", "false again"]);
     assert.deepEqual(items("Decide", 1).map((i) => i.json.side), ["false", "false again"]);
-    // first/last take the branch too — n8n declares the parameter on all three
     assert.equal(node.first(1).json.side, "false");
     assert.equal(node.last(1).json.side, "false again");
-    // $input's index is the node's INPUT (a Merge node's second input)
     assert.equal(input.all(1)[0].json.from, "input 1");
-    // an output beyond what the fixture pins is still refused, not invented
     assert.throws(() => node.all(2), /asks for output 2.*supplies 2 output\(s\)/s);
   });
 
@@ -110,19 +86,14 @@ describe("n8n globals surface (Plan 43 parity)", () => {
   });
 
   it("a single-output fixture keeps its old meaning, arrays-as-items included", async () => {
-    // The nested form is recognised only when EVERY element is an array, so an
-    // items array of objects is unchanged...
     const plain = await buildGlobals({ nodes: { Fetch: [{ json: { id: 7 } }] } });
     assert.deepEqual((plain.$ as (n: string) => { all: () => Array<{ json: { id: number } }> })("Fetch").all().map((i) => i.json.id), [7]);
-    // ...and a node whose single output carries ARRAY-valued json is written in
-    // the explicit item form, which is not an array of arrays.
     const arrays = await buildGlobals({ nodes: { Fetch: [{ json: [1, 2] }] } });
     assert.deepEqual((arrays.$ as (n: string) => { all: () => Array<{ json: number[] }> })("Fetch").all()[0].json, [1, 2]);
   });
 
   it("emulated proxies serialize cleanly — returning $node/$vars must not crash run's output", async () => {
     const g = await buildGlobals({ nodes: { Fetch: [{ json: { id: 7 } }] } });
-    // runNode ends in JSON.stringify(output); a node returning a proxy must not throw on toJSON.
     assert.equal(JSON.stringify({ snapshot: g.$node }), '{"snapshot":{}}');
     assert.equal(JSON.stringify({ v: g.$vars }), '{"v":{}}');
     assert.throws(() => (g.$node as Record<string, unknown>).Missing, /has no fixture data/, "a real (non-probe) key still errors");

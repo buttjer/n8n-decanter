@@ -1,6 +1,3 @@
-// Unit tests for the picker's pure state machine (lib/picker.mts, Plan 19).
-// The terminal IO half is TTY-only and verified manually — everything that
-// decides *what happens* on a key lives here and is covered.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { ForceableError } from "../../lib/errors.mts";
@@ -87,7 +84,6 @@ describe("sortByRecency (Plan 29)", () => {
       { id: "a", name: "Alpha", pulled: true, available: true, syncedAt: 500 },
     ];
     assert.deepEqual(sortByRecency(sameMtime).map((e) => e.name), ["Alpha", "Mike", "Zulu"]);
-    // two entries with NO syncedAt must not produce a NaN comparator either
     const unsynced: PickerEntry[] = [
       { id: "y", name: "Yankee", pulled: false, available: true },
       { id: "x", name: "Xray", pulled: false, available: true },
@@ -102,8 +98,6 @@ describe("sortByRecency (Plan 29)", () => {
   });
 
   it("composes with mergeRemote: pulled newest-first, then available remote, then unavailable", () => {
-    // The CLI sorts LOCALS only, then merges — mergeRemote appends, so the
-    // three-group order survives for free (Plan 29 / Plan 32 interaction).
     const merged = mergeRemote(sortByRecency(dated), [
       { id: "gated", name: "Gated", available: false },
       { id: "open", name: "Open", available: true },
@@ -190,9 +184,6 @@ describe("verb stage", () => {
   });
 
   it("a letter cycles through verbs starting with it", () => {
-    // Post-Plan-59 order: preflight, preflight --simulate, diff, pull, push,
-    // watch, executions — so FOUR rows start with "p" and the cursor starts on
-    // the first of them, making "p" a four-stop cycle.
     let s = next(reduceKey(verbState(), { name: "p", sequence: "p" }));
     assert.equal(PICKER_VERBS[s.verbCursor], "preflight --simulate");
     s = next(reduceKey(s, { name: "p", sequence: "p" }));
@@ -203,7 +194,6 @@ describe("verb stage", () => {
     assert.equal(PICKER_VERBS[s.verbCursor], "preflight", "wraps back to the top");
     s = next(reduceKey(s, { name: "e", sequence: "e" }));
     assert.equal(PICKER_VERBS[s.verbCursor], "executions");
-    // a sole match is a fixpoint, not a no-op: "d" from the end wraps forward
     s = next(reduceKey(s, { name: "d", sequence: "d" }));
     assert.equal(PICKER_VERBS[s.verbCursor], "diff");
     s = next(reduceKey(s, { name: "d", sequence: "d" }));
@@ -226,7 +216,6 @@ describe("verb stage", () => {
   });
 
   it("enter carries the workflow name for the trace line", () => {
-    // Cursor 0 is `preflight` (Plan 59 put the read-only gate first).
     assert.deepEqual(reduceKey(verbState(), { name: "return" }), {
       done: true,
       result: { verb: "preflight", id: "aaa111", name: "Billing Sync" },
@@ -234,8 +223,6 @@ describe("verb stage", () => {
   });
 
   it("a flag-carrying row resolves as its whole label, flags included", () => {
-    // `preflight --simulate` is one row, not a verb — the CLI's PICKER_ACTIONS
-    // maps the label to a verb plus a flag set.
     const s = next(reduceKey(verbState(), { name: "down" }));
     assert.deepEqual(reduceKey(s, { name: "return" }), {
       done: true,
@@ -245,8 +232,6 @@ describe("verb stage", () => {
 });
 
 describe("renderLines (pure view, Plan 23)", () => {
-  // Strip SGR escapes so assertions hold whether or not the test stream is a
-  // color-capable TTY — this is exactly the monochrome/NO_COLOR reader's view.
   // biome-ignore lint/suspicious/noControlCharactersInRegex: stripping literal ANSI SGR escapes is the point.
   const plain = (s: string): string => s.replace(/\x1b\[[0-9;]*m/g, "");
   const mixed: PickerEntry[] = [
@@ -269,7 +254,6 @@ describe("renderLines (pure view, Plan 23)", () => {
     const hollow = lines.find((l) => l.includes("A "))!;
     assert.match(billing, /●\s+Billing Sync/);
     assert.match(hollow, /○\s+A/);
-    // legend states the key once in the footer
     assert.ok(lines.some((l) => l.includes("● pulled") && l.includes("○ not pulled")));
   });
 
@@ -401,8 +385,6 @@ describe("runVerbWithForceRetry (Plan 29)", () => {
     assert.deepEqual(forces, [false], "declining must not push anything");
   });
 
-  // The whole point of the typed error: --force cannot fix a layout violation,
-  // so offering the retry there would be a lie.
   it("a non-forceable failure is logged and never prompts", async () => {
     const { log, lines } = capture();
     let asked = 0;

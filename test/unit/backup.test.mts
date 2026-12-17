@@ -1,7 +1,3 @@
-// Unit tests for git-native workflow backups (lib/backup.mts, Plan 51 Part B):
-// versionId dedup, rolling prune to N, the restore assembly (re-inline jsCode,
-// strip runtime state, preserve node ids), and restore selection. A stub
-// N8nApi stands in for the instance — no ports, no real n8n.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -16,7 +12,6 @@ after(() => rmSync(TMP, { recursive: true, force: true }));
 
 const silent: Log = { info() {}, ok() {}, warn() {}, error() {} };
 
-/** A compliant workflow folder: one Code node behind a placeholder + its file. */
 function workflowDir(id: string, jsBody = "return items;"): string {
   const dir = mkdtempSync(path.join(TMP, "wf-"));
   mkdirSync(path.join(dir, "code"), { recursive: true });
@@ -27,7 +22,6 @@ function workflowDir(id: string, jsBody = "return items;"): string {
   return dir;
 }
 
-/** The full REST export the instance would return for `id`. */
 function restWorkflow(id: string, versionId: string): Workflow {
   return {
     id, name: "Order Sync", active: false, versionId, activeVersionId: null,
@@ -38,7 +32,6 @@ function restWorkflow(id: string, versionId: string): Workflow {
   } as unknown as Workflow;
 }
 
-/** Stub N8nApi: getWorkflow returns a scripted export, createWorkflow records the body. */
 function stubApi(scripted: Workflow, created: { body?: Record<string, unknown> }): N8nApi {
   return {
     getWorkflow: async () => scripted,
@@ -67,12 +60,10 @@ describe("backupCreate", () => {
     assert.equal(stored.description, "syncs orders", "description kept");
     assert.match(path.basename(r1.file!), /^2026-07-23T14-30-00Z\.ver-a\.json$/, "filesystem-safe timestamp + short versionId");
 
-    // same versionId → skip (no redundant identical copy)
     const r2 = await backupCreate(stubApi(restWorkflow("wf1", "ver-a"), {}), dir, { limit: 20, now: at(1) }, silent);
     assert.equal(r2.skipped, true);
     assert.equal(listBackups(dir).length, 1, "no second file written");
 
-    // changed versionId → new file
     const r3 = await backupCreate(stubApi(restWorkflow("wf1", "ver-b"), {}), dir, { limit: 20, now: at(2) }, silent);
     assert.equal(r3.skipped, false);
     assert.equal(listBackups(dir).length, 2);
@@ -92,7 +83,6 @@ describe("backupCreate", () => {
 });
 
 describe("backupRestore", () => {
-  /** Write a backup file directly into the folder's store. */
   function writeBackup(dir: string, versionId: string, sec: number): void {
     const backupsDir = path.join(dir, BACKUPS_DIR);
     mkdirSync(backupsDir, { recursive: true });
@@ -130,8 +120,6 @@ describe("backupRestore", () => {
     writeBackup(dir, "ver-new", 5);
     const [older, newer] = listBackups(dir);
 
-    // The POSTed body is identical for both files, so selection is asserted on
-    // the `restored … from <file>` line — the only place the pick surfaces.
     const restoredFrom = async (ref?: string): Promise<string> => {
       let line = "";
       const capture: Log = { ...silent, ok: (m) => { line = m; } };
@@ -156,7 +144,7 @@ describe("backupRestore", () => {
   it("errors clearly when the selected backup references a missing code file", async () => {
     const dir = workflowDir("wf6");
     writeBackup(dir, "ver-a", 0);
-    rmSync(path.join(dir, "code", "transform.js")); // the file the placeholder points at is gone
+    rmSync(path.join(dir, "code", "transform.js"));
     await assert.rejects(
       backupRestore(stubApi(restWorkflow("wf6", "ver-a"), {}), dir, { host: "http://n8n.local" }, silent),
       /missing|does not comply/,

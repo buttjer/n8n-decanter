@@ -1,14 +1,8 @@
-// Unit tests for the public-API 403 → scope hint mapping (lib/api.mts),
-// Plan 63 task 6.
-//
 // n8n answers a valid-but-under-scoped key with a bare 403 and names no scope,
 // so the user is left guessing which of eight to add. The trap Plan 25 verified
 // live is the reason this is per-endpoint rather than one generic line: column
 // and row reads have DISTINCT scopes that do not fold into `dataTable:read`, so
 // a key that lists tables fine still 403s on `/columns`.
-//
-// Driven through the real `N8nApi` against a node:http server that 403s
-// everything — no n8n, no Docker.
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -25,7 +19,6 @@ before(async () => {
 });
 after(async () => { await new Promise<void>((r) => server.close(() => r())); });
 
-/** The rejected promise's message, so each case reads as one assertion. */
 async function refusal(call: Promise<unknown>): Promise<string> {
   try {
     await call;
@@ -108,8 +101,6 @@ describe("upstream auth mode (Plan 92)", () => {
     assert.doesNotMatch(msg, /Settings → n8n API/, "sending them to mint a key would be the wrong fix");
   });
 
-  // Before Plan 92 a 401 fell through to the bare status line — the least
-  // helpful landing spot, and the one upstream mode makes most likely.
   it("401 in credentials mode points at the key variable", async () => {
     status = 401;
     const msg = await refusal(new N8nApi({ host: base, apiKey: "bad" }).getWorkflow("wf1"));

@@ -1,5 +1,3 @@
-// Unit tests for the node compiler (lib/compile.mts) — the plans/14 bundling
-// path and, critically, the byte-identity of the no-import fast path.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -14,7 +12,6 @@ after(() => rmSync(TMP, { recursive: true, force: true }));
 
 const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
 
-/** A minimal sync dir: config + shared helper + one workflow code dir. */
 function makeSyncDir(name: string, config: object = {}): { root: string; codeDir: string } {
   const root = path.join(TMP, name);
   const codeDir = path.join(root, "workflows", "WF", "code");
@@ -106,10 +103,6 @@ describe("compileNode", () => {
     assert.match(code, /shared\/money\.ts/, "sync-root-relative module label");
     assert.match(code, /return __n8n_node\.default\(\);\n$/, "re-enter footer keeps it a function body");
     assert.match(code, /\n {2}\/\/ workflows\/WF\/code\/node\.ts\n/, "a .ts entry keeps its node.ts label");
-    // Golden: sha256 of compileTs's bundle output for exactly this fixture,
-    // captured 2026-10-25 from main @ 291b3a3 (Plan 24 phase 0). A .ts node's
-    // compiled bytes are its marker hash, so any drift here reads as a code
-    // change on every bundled .ts node in every user's project.
     assert.equal(
       createHash("sha256").update(code).digest("hex"),
       "97cf7b5750729a5a572ff779d0e7ca723e3ce3151e58a034037c078234ab44aa",
@@ -122,21 +115,12 @@ describe("compileNode", () => {
   });
 
   it("bundled output is rename-stable: the same source under a different filename compiles byte-identically", async () => {
-    // Regression: esbuild labels every bundled module with a `// <path>`
-    // comment, and the entry used to be labelled with the node's own filename.
-    // That put the filename inside the compiled bytes -> inside the
-    // `@ts-n8n sha256:` marker, so a pure remote rename (which makes `pull`
-    // rename the local .ts) left the node reading "push pending" on a
-    // comment-only diff. Only the smoke suite caught it, and that runs on
-    // release PRs alone.
     const { codeDir } = makeSyncDir("rename");
     const src = 'import { total, type Line } from "../../../shared/money";\nconst lines: Line[] = $input.all().map((i: any) => i.json);\nreturn [{ json: { total: total(lines) } }];\n';
     const before = path.join(codeDir, "compute.ts");
     writeFileSync(before, src);
     const compiledBefore = await compileNode(before);
 
-    // exactly what `pull` does when the node is renamed in n8n — same dir,
-    // same bytes, new name (unicode, as the smoke suite renames it)
     const after = path.join(codeDir, "ümläut-nödé.ts");
     writeFileSync(after, src);
     const compiledAfter = await compileNode(after);
@@ -202,7 +186,6 @@ describe("compileNode", () => {
 
   it("a sync-dir escape warns and still bundles; the push paths can silence the repeat (Plan 79 task 7)", async () => {
     const { codeDir } = makeSyncDir("escape");
-    // the escape target lives NEXT TO the sync dir — outside it
     const outside = path.join(TMP, "escape-outside");
     mkdirSync(outside, { recursive: true });
     writeFileSync(path.join(outside, "vat.ts"), "export const VAT = 0.19;\n");
@@ -215,22 +198,14 @@ describe("compileNode", () => {
     assert.match(code, /0\.19/, "the escape target still bundles");
     const out = await new AsyncFunction(code)();
     assert.deepEqual(out, [{ json: { vat: 0.19 } }]);
-    // the guard-owning callers silence the compile-time repeat
     warned.length = 0;
     await compileNode(file, log as never, { quietImportWarnings: true });
     assert.deepEqual(warned, [], "quietImportWarnings must suppress the advisory channel");
-    // and a genuinely missing target still fails loudly, advisory or not
     writeFileSync(file, 'import { X } from "../../../../escape-nowhere/x";\nreturn [X];\n');
     await assert.rejects(() => compileNode(file), /bundling failed/);
   });
 
   it("guard and bundler agree when a symlink sits BETWEEN the sync root and the node file", async () => {
-    // The other symlink direction: workflows/ itself points out of the sync
-    // dir's real tree. The import guard approves ../../../shared/money in the
-    // SPELLED space, so the bundler must resolve it there too — realpathing
-    // resolveDir made esbuild resolve from the symlink target and disagree
-    // with the guard (failing, or worse, silently bundling a sibling
-    // checkout's file). Only the LABEL base may be realpathed.
     const root = path.join(TMP, "midlink");
     mkdirSync(path.join(root, "shared"), { recursive: true });
     writeFileSync(path.join(root, "decanter.config.json"), JSON.stringify({ root: "./workflows", workflows: [] }));
@@ -258,9 +233,6 @@ describe("compileNode", () => {
   });
 });
 
-// Plan 24: a .js node that imports is bundled exactly like a .ts node.
-// "Managed" is the one predicate push, pull, status, run and diff share, so
-// what counts as an import here decides which tier a .js file lands in.
 describe("isManagedSource", () => {
   it("a .ts path is managed without reading the file", () => {
     assert.equal(isManagedSource(path.join(TMP, "never-written", "node.ts")), true);
@@ -276,14 +248,11 @@ describe("isManagedSource", () => {
   it("a .js file without a static import declaration stays verbatim", () => {
     const { codeDir } = makeSyncDir("verbatim-js");
     const cases: Record<string, string> = {
-      // editor-only type: the scanner stops at the first statement, and a
-      // JSDoc comment is never a declaration
       "jsdoc-type.js": "/** @typedef {import('../shared/x').Y} Y */\nconst y = 1;\nreturn [{ json: { y } }];\n",
       "dynamic.js": 'const m = await import("../../../shared/money");\nreturn [{ json: { m: typeof m } }];\n',
       "line-comment.js": '// import { total } from "../../../shared/money";\nreturn [];\n',
       "block-comment.js": '/* import { total } from "../../../shared/money"; */\nreturn [];\n',
       "plain.js": "const a = 1;\nreturn [{ json: { a } }];\n",
-      // a line-anchored regex would take each of these for a declaration
       "mid-file.js": 'const x = 1;\nimport y from "./y";\nreturn [x];\n',
       "dynamic-top.js": 'import("../../../shared/money").then((m) => m.total([]));\nreturn [];\n',
       "import-meta.js": "import.meta.url;\nreturn [];\n",
@@ -348,8 +317,6 @@ describe("compileNode — a .js entry", () => {
   });
 
   it("parses a .js entry as JavaScript, not TypeScript", async () => {
-    // the loader follows the extension: a type annotation is a syntax error
-    // in a .js file, in the bundle branch and the no-import branch alike
     const { codeDir } = makeSyncDir("js-loader");
     const bundled = path.join(codeDir, "bundled.js");
     writeFileSync(bundled, 'import { total } from "../../../shared/money";\nconst n: number = total([]);\nreturn [{ json: { n } }];\n');
@@ -387,8 +354,6 @@ describe("localBody", () => {
 
   it("returns a no-import .js file's raw bytes exactly", async () => {
     const { codeDir } = makeSyncDir("lb-raw");
-    // no trailing newline, CRLF and a non-ASCII literal: a compile would
-    // normalise all three, so only an untouched read survives this
     const src = 'const t = "kompatibilní s";\r\nreturn [{ json: { t } }];';
     writeFileSync(path.join(codeDir, "plain.js"), src);
     assert.equal(await localBody(codeDir, "plain.js"), src);

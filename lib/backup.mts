@@ -1,17 +1,3 @@
-// Git-native workflow backups (Plan 51 Part B): a versioned, redeployable
-// disaster-recovery store per workflow. Both MCP and REST only expose the
-// current draft tip, and MCP's read is sanitized (no credential refs, no
-// pinData/staticData/description) — so git is the ONLY place a redeployable
-// version history can live. `backup create` captures the full-fidelity REST
-// export into `backups/<timestamp>.<short-versionId>.json` (jsCode kept as
-// `//@file:` placeholders — no code duplication); `backup restore` re-inlines
-// the code and REST-POSTs a NEW, unpublished workflow with node ids preserved.
-//
-// This is disaster recovery, not sync: restore creates a *new* workflow, it
-// does not reconcile an existing one — structure ownership stays with n8n
-// (Plan 32). The store is committed deliberately by the user (it carries
-// credential refs + any secrets embedded in node params) — decanter never
-// auto-commits it.
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -24,26 +10,21 @@ import type { Log, Workflow, WorkflowNode } from "./types.mts";
 import { FILE_PLACEHOLDER_PREFIX, isJsCodeNode, placeholderFile } from "./util.mts";
 import { validateWorkflowDir } from "./validate.mts";
 
-/** The per-workflow backup store subdir — committed (unlike `executions/`). */
 export const BACKUPS_DIR = "backups";
 
-/** Runtime state stripped from the stored export (churny/semi-sensitive). */
 const STRIP_FIELDS = ["pinData", "staticData"] as const;
 
-/** One retained backup on disk. */
 export interface BackupEntry {
-  file: string; // absolute path
-  name: string; // file basename
-  timestamp: string; // filesystem-safe ISO, from the name
-  versionId: string; // short id from the name (full one lives inside)
+  file: string;
+  name: string;
+  timestamp: string;
+  versionId: string;
 }
 
-/** `2026-07-23T14-30-00Z` — ISO with `:` and the `.mmm` fraction made path-safe. */
 function fsTimestamp(now: Date): string {
   return now.toISOString().replace(/\.\d{3}Z$/, "Z").replace(/:/g, "-");
 }
 
-/** The retained backups, oldest → newest (timestamp prefix sorts chronologically). */
 export function listBackups(dir: string): BackupEntry[] {
   const backupsDir = path.join(dir, BACKUPS_DIR);
   if (!existsSync(backupsDir)) return [];
@@ -51,7 +32,6 @@ export function listBackups(dir: string): BackupEntry[] {
     .filter((f) => f.endsWith(".json"))
     .sort()
     .map((name) => {
-      // <fs-timestamp>.<short-versionId>.json
       const stem = name.replace(/\.json$/, "");
       const dot = stem.lastIndexOf(".");
       return {
@@ -63,7 +43,6 @@ export function listBackups(dir: string): BackupEntry[] {
     });
 }
 
-/** Node count of a stored backup (best-effort — for the list/label lines). */
 function nodeCount(entry: BackupEntry): number {
   try {
     return (JSON.parse(readFileSync(entry.file, "utf8")) as Workflow).nodes?.length ?? 0;
@@ -72,7 +51,6 @@ function nodeCount(entry: BackupEntry): number {
   }
 }
 
-/** Credential-rebind hints: each node's credential refs (source-instance ids). */
 function credentialHints(nodes: WorkflowNode[]): string[] {
   const hints: string[] = [];
   for (const node of nodes) {
@@ -85,12 +63,6 @@ function credentialHints(nodes: WorkflowNode[]): string[] {
   return hints;
 }
 
-/**
- * `backup create` — instance → git. REST-GET the current draft, dedup on an
- * unchanged `versionId`, strip runtime state, placeholder each Code node's
- * `jsCode`, write a new timestamped file, rolling-prune to `backupLimit`, and
- * PII-warn. NOT auto-committed — the user reviews and `git add`s.
- */
 export async function backupCreate(
   api: N8nApi,
   dir: string,
@@ -109,9 +81,6 @@ export async function backupCreate(
     return { file: null, skipped: true };
   }
 
-  // Placeholder each tracked Code node's jsCode (no code duplication); an
-  // untracked Code node (never pulled) keeps its inline code so restore still
-  // works, with a hint to pull first.
   const out = structuredClone(wf) as Workflow;
   for (const field of STRIP_FIELDS) delete (out as Record<string, unknown>)[field];
   for (const node of out.nodes) {
@@ -129,9 +98,8 @@ export async function backupCreate(
   writeFileSync(file, JSON.stringify(out, null, 2) + "\n");
   log.ok(`backed up "${wf.name}" -> ${path.join(BACKUPS_DIR, fileName)} (versionId ${short})`);
 
-  // Rolling prune the working set (git keeps the full history regardless).
   if (limit > 0) {
-    const all = listBackups(dir); // includes the just-written file
+    const all = listBackups(dir);
     const excess = all.length - limit;
     for (let i = 0; i < excess; i++) {
       rmSync(all[i].file);
@@ -143,16 +111,13 @@ export async function backupCreate(
   return { file, skipped: false };
 }
 
-/** Re-inline each placeholdered Code node's jsCode from its `code/` file. */
 async function assembleForRestore(dir: string, backup: Workflow, log: Log): Promise<{ body: Record<string, unknown>; nodes: WorkflowNode[] }> {
-  // Compliance-guard the folder so a broken layout can't deploy (the code
-  // files behind the placeholders must exist and be well-formed).
   assertCompliant(validateWorkflowDir(dir), log, `"${path.basename(dir)}"`);
   const nodes = structuredClone(backup.nodes);
   for (const node of nodes) {
     if (!isJsCodeNode(node)) continue;
     const file = placeholderFile(node);
-    if (file === null) continue; // inline code (untracked node) — leave as-is
+    if (file === null) continue;
     try {
       const { jsCode } = await buildNodeCode(dir, file, log, { quietImportWarnings: true });
       node.parameters.jsCode = jsCode;
@@ -174,13 +139,6 @@ async function assembleForRestore(dir: string, backup: Workflow, log: Log): Prom
   return { body, nodes };
 }
 
-/**
- * `backup restore` — git → instance. Select a backup (latest by default; a
- * positional backup ref, or a TTY chooser), re-inline the Code-node source,
- * compliance-guard the assembly, and REST-POST a NEW, unpublished workflow
- * (new workflow id; node ids preserved). Prints credential-rebind hints + the
- * editor URL; publish is the operator's next step.
- */
 export async function backupRestore(
   api: N8nApi,
   dir: string,
@@ -191,7 +149,7 @@ export async function backupRestore(
   if (backups.length === 0) throw new Error(`no backups in ${path.basename(dir)}/${BACKUPS_DIR}/ — run \`backup create\` first`);
 
   const selected = await selectBackup(backups, { ref, interactive }, log);
-  if (selected === null) return null; // user quit the chooser
+  if (selected === null) return null;
 
   const backup = JSON.parse(readFileSync(selected.file, "utf8")) as Workflow;
   const { body, nodes } = await assembleForRestore(dir, backup, log);
@@ -213,20 +171,6 @@ export async function backupRestore(
   return { id: created.id };
 }
 
-/**
- * A **backup ref** resolves like a workflow ref does — untyped, by shape, over
- * the two keys `backup list` prints. Both are in the filename
- * (`<timestamp>.<shortVersionId>.json`), so one positional covers both without
- * the caller having to say which it meant:
- *
- * - **timestamp** — exact, or any prefix of the filename (a bare date works)
- * - **versionId** — the short one in the filename, the full one the user pastes
- *   from n8n (a prefix of which the short id is the head), or the full one
- *   stored *inside* the backup
- *
- * The two key spaces don't collide in practice (timestamps lead with a date,
- * versionIds are uuids), so first-match-wins needs no tie-break.
- */
 function matchesBackupRef(b: BackupEntry, ref: string): boolean {
   if (b.timestamp === ref || b.name.startsWith(ref)) return true;
   if (b.versionId === ref || ref.startsWith(b.versionId)) return true;
@@ -237,7 +181,6 @@ function matchesBackupRef(b: BackupEntry, ref: string): boolean {
   }
 }
 
-/** Pick which backup to restore: an explicit ref, else a TTY chooser, else latest. */
 async function selectBackup(
   backups: BackupEntry[],
   { ref, interactive }: { ref?: string; interactive: boolean },
@@ -253,7 +196,6 @@ async function selectBackup(
   return promptBackup(backups, latest, log);
 }
 
-/** Minimal numbered TTY chooser (Enter = latest). */
 async function promptBackup(backups: BackupEntry[], latest: BackupEntry, log: Log): Promise<BackupEntry | null> {
   log.info("choose a backup to restore (newest last):");
   backups.forEach((b, i) => {
@@ -275,7 +217,6 @@ async function promptBackup(backups: BackupEntry[], latest: BackupEntry, log: Lo
   }
 }
 
-/** `backup list` — the retained backups: timestamp · versionId · node count. */
 export function backupList(dir: string, log: Log, { json = false }: { json?: boolean } = {}): void {
   const backups = listBackups(dir);
   if (json) {

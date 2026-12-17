@@ -1,7 +1,3 @@
-// Unit tests for template/decanter-ts-plugin — the editor-only language-service
-// plugin that hides false TS1108/TS1375/TS1378 on n8n node files. The plugin is
-// CommonJS and ships as an inert .example in template/, so it is copied to a
-// temp dir as index.js and require()d from there.
 import assert from "node:assert/strict";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -22,8 +18,6 @@ const TEMPLATE_PLUGIN = fileURLToPath(
   new URL("../../template/decanter-ts-plugin/index.js.example", import.meta.url),
 );
 const tmp = mkdtempSync(path.join(tmpdir(), "decanter-ts-plugin-"));
-// The plugin is require()d out of here for the whole file, so it can only be
-// removed once every test has run — hence after(), not a per-test cleanup.
 after(() => rmSync(tmp, { recursive: true, force: true }));
 copyFileSync(TEMPLATE_PLUGIN, path.join(tmp, "index.js"));
 const init = createRequire(import.meta.url)(path.join(tmp, "index.js")) as PluginFactory;
@@ -90,8 +84,6 @@ describe("decanter-ts-plugin: recognition and filtering (stub language service)"
 });
 
 describe("decanter-ts-plugin: against a real language service", () => {
-  // In-memory project mirroring the template tsconfig; /ws/wf is a workflow
-  // folder (has .decanter.json), /ws/other is not.
   const NODE_FILE = "/ws/wf/code/node.js";
   const PLAIN_FILE = "/ws/other/plain.js";
   const files = new Map<string, string>([
@@ -132,7 +124,7 @@ describe("decanter-ts-plugin: against a real language service", () => {
   it("the proxy drops them for the node file but keeps genuine type errors", () => {
     const all = [...proxy.getSemanticDiagnostics(NODE_FILE), ...proxy.getSyntacticDiagnostics(NODE_FILE)];
     for (const code of FILTERED) assert.ok(!codes(all).includes(code), `TS${code} not filtered`);
-    assert.ok(codes(all).includes(2349), `genuine error TS2349 lost: ${codes(all)}`); // n() — not callable
+    assert.ok(codes(all).includes(2349), `genuine error TS2349 lost: ${codes(all)}`);
   });
 
   it("the proxy keeps TS1108 for a file outside any workflow folder", () => {

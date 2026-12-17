@@ -1,22 +1,3 @@
-// Plan 35 field test — HTML report generator ("what actually happened in the
-// agentic part"). Turns a round's stream-json transcripts + verify results +
-// guard.log into ONE self-contained, redacted HTML file: a chat-style timeline
-// of each blind session — user prompts, agent reasoning, every tool call +
-// result, guard events, and the scripted invariant verdict. Debuggability, not
-// grading (grading is a separate unblinded pass).
-//
-// Usage:
-//   node test/field-test/report.mts <manifest.json> [--out <file.html>] [S1 S2 …]
-//   node test/field-test/report.mts --from <raw.tgz>  [--out <file.html>] [S1 S2 …]
-//   node test/field-test/report.mts --help
-//
-// With no scenario ids, every folder under <harnessRoot>/transcripts is included.
-// Secrets (MCP token / API key from the manifest) are redacted everywhere.
-//
-// `--from` renders a COMMITTED archive (test/field-test/runs/<iso>-<runId>/raw.tgz)
-// with no live run around: the tarball is unpacked to a temp dir and rendered as
-// if it were a fresh harness root. That's what makes the raw the source of truth
-// — a view can change months later and still be regenerated from what git holds.
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,23 +15,18 @@ const outFlag = argv.indexOf("--out");
 const outArg = outFlag >= 0 ? argv[outFlag + 1] : undefined;
 const fromFlag = argv.indexOf("--from");
 const fromArg = fromFlag >= 0 ? argv[fromFlag + 1] : undefined;
-// NB: only skip the token AFTER a flag when that flag is actually present.
-// Without this guard, outFlag === -1 makes `outFlag + 1 === 0` swallow the
-// manifest itself, so `report.mts <manifest>` always failed with "pass …".
 const valueIdx = new Set([outFlag, fromFlag].filter((i) => i >= 0).map((i) => i + 1));
 const positional = argv.filter((a, i) => !a.startsWith("--") && !valueIdx.has(i));
 
-/** Unpack a committed raw.tgz into a temp dir and point the renderer at it. */
 function unpackArchive(tgz: string): string {
   if (!existsSync(tgz)) { console.error(`report: no such archive: ${tgz}`); process.exit(2); }
   const dir = mkdtempSync(path.join(tmpdir(), "field-raw-"));
   execFileSync("tar", ["-xzf", path.resolve(tgz), "-C", dir], { stdio: "ignore" });
   const mf = path.join(dir, "manifest.json");
   if (!existsSync(mf)) { console.error(`report: ${tgz} has no manifest.json`); process.exit(2); }
-  // rebase the recorded (now-gone) run paths onto the unpacked copy
   const m = JSON.parse(readFileSync(mf, "utf8")) as Manifest;
   m.harnessRoot = dir;
-  m.workDir = path.join(dir, "work.git"); // bare clone — git -C works, no worktree
+  m.workDir = path.join(dir, "work.git");
   writeFileSync(mf, JSON.stringify(m, null, 2));
   return mf;
 }
@@ -61,14 +37,9 @@ if (!manifestPath) { console.error("report: pass <manifest.json>, --from <raw.tg
 const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Manifest;
 const HR = manifest.harnessRoot;
 const TDIR = path.join(HR, "transcripts");
-// An archive carries the scenario files AS RUN — always prefer them. Scenarios
-// get reworked between rounds, so rendering an old round against today's files
-// would caption its turns with prompts that were never sent.
 const SCENARIO_DIR = existsSync(path.join(HR, "scenarios")) ? path.join(HR, "scenarios") : path.join(HERE, "scenarios");
-// rendering an archive defaults next to the archive, not into the temp dir
 const OUT = outArg ?? (fromArg ? path.join(path.dirname(path.resolve(fromArg)), "report.html") : path.join(HR, "report.html"));
 
-// ---------- redaction + escaping ----------
 const SECRETS = [manifest.mcpToken, manifest.apiKey].filter((s): s is string => !!s && s.length > 8);
 function redact(s: string): string {
   let out = s;
@@ -79,7 +50,6 @@ const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 const clean = (s: string) => esc(redact(s));
 const trunc = (s: string, n = 4000) => (s.length > n ? s.slice(0, n) + `\n… (${s.length - n} more chars)` : s);
 
-// ---------- transcript parsing ----------
 type Ev =
   | { kind: "agent-text"; text: string }
   | { kind: "tool-call"; name: string; id: string; input: Record<string, unknown> }
@@ -111,7 +81,6 @@ function parseTurn(file: string): Ev[] {
   return evs;
 }
 
-// ---------- scenario prompts (for the "user says" bubbles) ----------
 function scenarioTurns(id: string): { persona: string; turns: string[]; verifyWorkflows?: unknown } {
   const file = path.join(SCENARIO_DIR, `${id}.md`);
   if (!existsSync(file)) return { persona: "", turns: [] };
@@ -120,12 +89,6 @@ function scenarioTurns(id: string): { persona: string; turns: string[]; verifyWo
   try { const o = JSON.parse(m[1]); return { persona: o.persona ?? "", turns: o.turns ?? [], verifyWorkflows: o.verifyWorkflows }; } catch { return { persona: "", turns: [] }; }
 }
 
-// ---------- syntax highlighting + diffs (server-side; the file stays self-contained) ----------
-/**
- * Tiny JS/TS/JSON highlighter. Deliberately regex-based and dependency-free —
- * the report must remain ONE self-contained file (no CDN). Redacts first, then
- * tokenizes, escaping every emitted piece.
- */
 function hl(src: string): string {
   const s = redact(src);
   const re = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)|(\b\d+(?:\.\d+)?\b)|(\b(?:const|let|var|function|return|if|else|for|of|in|while|do|new|await|async|class|extends|import|export|from|try|catch|finally|throw|typeof|instanceof|null|undefined|true|false|this)\b)/g;
@@ -141,12 +104,11 @@ function hl(src: string): string {
   return out + esc(s.slice(last));
 }
 
-/** Minimal LCS line diff. Inputs are single-edit snippets, so O(n·m) is fine (capped). */
 function lineDiff(a: string[], b: string[]): Array<{ t: " " | "-" | "+"; s: string }> {
   const n = a.length;
   const m = b.length;
   const out: Array<{ t: " " | "-" | "+"; s: string }> = [];
-  if (n * m > 250_000) { // pathological input — fall back to a plain block diff
+  if (n * m > 250_000) {
     for (const l of a) out.push({ t: "-", s: l });
     for (const l of b) out.push({ t: "+", s: l });
     return out;
@@ -167,26 +129,21 @@ function lineDiff(a: string[], b: string[]): Array<{ t: " " | "-" | "+"; s: stri
   return out;
 }
 
-/** A highlighted +/- diff, rendered directly under the agent action that caused it. */
 function diffHtml(oldS: string, newS: string): string {
   const rows = lineDiff(trunc(oldS, 6000).split("\n"), trunc(newS, 6000).split("\n"));
   const lines = rows.map((r) => `<span class="dl ${r.t === "+" ? "dadd" : r.t === "-" ? "ddel" : "dctx"}">${esc(r.t)} ${hl(r.s)}</span>`).join("\n");
   return `<pre class="tin diff">${lines}</pre>`;
 }
 
-/** A new file: every line is an addition. */
 function addedHtml(content: string): string {
   const lines = trunc(content, 6000).split("\n").map((l) => `<span class="dl dadd">+ ${hl(l)}</span>`).join("\n");
   return `<pre class="tin diff">${lines}</pre>`;
 }
 
-// ---------- tool-call summaries ----------
 function toolSummary(name: string, input: Record<string, unknown>): { icon: string; label: string; body: string; html?: string } {
   const s = (v: unknown) => String(v ?? "");
   if (name === "Bash") return { icon: "⌘", label: "Bash", body: s(input.command) };
   if (name === "Read") return { icon: "▤", label: "Read", body: s(input.file_path) };
-  // File-changing actions render as a highlighted diff INLINE, under the action
-  // that caused the change (rather than only in the separate progression view).
   if (name === "Write") return { icon: "✎", label: "Write " + s(input.file_path), body: s(input.content), html: addedHtml(s(input.content)) };
   if (name === "Edit") return { icon: "✎", label: "Edit " + s(input.file_path), body: "", html: diffHtml(s(input.old_string), s(input.new_string)) };
   if (name === "Glob" || name === "Grep") return { icon: "⌕", label: name, body: s(input.pattern ?? input.query) };
@@ -196,14 +153,11 @@ function toolSummary(name: string, input: Record<string, unknown>): { icon: stri
   return { icon: "•", label: name, body: JSON.stringify(input, null, 2) };
 }
 
-// ---------- workflow progression (the workDir git history: pull/push auto-commit) ----------
 function gitOut(args: string[]): string {
   if (!manifest.workDir) return "";
   try { return execFileSync("git", ["-C", manifest.workDir, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }); } catch { return ""; }
 }
 function renderProgression(): string {
-  // a live run points at the workDir (has .git); an archive points at the bare
-  // work.git clone (has HEAD) — `git -C` reads both the same way
   const repo = manifest.workDir;
   if (!repo || !(existsSync(path.join(repo, ".git")) || existsSync(path.join(repo, "HEAD")))) return "";
   const log = gitOut(["log", "--reverse", "--format=%H%x1f%ci%x1f%s", "--", "workflows"]).trim();
@@ -218,17 +172,11 @@ function renderProgression(): string {
   return `<section id="progression"><h2>Workflow progression</h2><p class="persona">Every decanter <code>pull</code>/<code>push</code> auto-commits, so the <code>workflows/</code> tree is a turn-by-turn record — click a commit for its diff (code + <code>workflow.json</code>).</p>${rows}</section>`;
 }
 
-// ---------- render ----------
 function renderScenario(id: string): { nav: string; html: string; verdict: string } {
   const dir = path.join(TDIR, id);
   const { persona, turns, verifyWorkflows } = scenarioTurns(id);
   const verifyFile = path.join(HR, `verify-${id}.json`);
   const verify = existsSync(verifyFile) ? JSON.parse(readFileSync(verifyFile, "utf8")) : null;
-  // "no verdict" has two very different meanings and they used to render alike:
-  // S13 declares `verifyWorkflows: "none"` and is graded from the transcript on
-  // purpose, while a round whose verifier died is simply UNGRADED. Reading the
-  // second as the first is how four archived rounds passed for "covered"
-  // (Plan 78 finding 1).
   const byDesign = verifyWorkflows === "none";
   const verdict = verify ? (verify.passed ? "PASS" : `FAIL (${verify.violations})`) : byDesign ? "—" : "UNGRADED";
 
@@ -238,8 +186,6 @@ function renderScenario(id: string): { nav: string; html: string; verdict: strin
     const evs = parseTurn(path.join(dir, tf));
     const resultById = new Map(evs.filter((e): e is Extract<Ev, { kind: "tool-result" }> => e.kind === "tool-result").map((e) => [e.id, e]));
     body += `<div class="turn"><div class="turn-h">Turn ${i + 1}</div>`;
-    // the recorded prompt is what was ACTUALLY sent; the scenario file is only a
-    // fallback for rounds predating that record (and may have moved on since)
     const recorded = path.join(dir, tf.replace(/\.jsonl$/, ".prompt.txt"));
     const prompt = existsSync(recorded) ? readFileSync(recorded, "utf8").trimEnd() : turns[i];
     if (prompt) body += `<div class="msg user"><div class="who">user</div><div class="bubble">${clean(prompt)}</div></div>`;
@@ -250,7 +196,6 @@ function renderScenario(id: string): { nav: string; html: string; verdict: strin
         const { icon, label, body: b, html: bHtml } = toolSummary(e.name, e.input);
         const res = resultById.get(e.id);
         const resHtml = res ? `<div class="tres ${res.isError ? "err" : ""}"><span class="tlab">${res.isError ? "error" : "result"}</span><pre>${clean(trunc(res.text))}</pre></div>` : "";
-        // a file-changing action carries its own pre-rendered diff; everything else is plain text
         const inHtml = bHtml ?? `<pre class="tin">${clean(trunc(b, 2500))}</pre>`;
         body += `<details class="tool${e.name.startsWith("mcp__") ? " mcp" : ""}${bHtml ? " edit" : ""}${res?.isError ? " has-err" : ""}"><summary><span class="ticon">${icon}</span> <span class="tname">${esc(label)}</span></summary>${inHtml}${resHtml}</details>`;
       } else if (e.kind === "result") {
@@ -279,14 +224,11 @@ function renderScenario(id: string): { nav: string; html: string; verdict: strin
   }
 
   const cls = verdict.startsWith("PASS") ? "pass" : verdict === "—" ? "na" : "fail";
-  // UNGRADED shares the FAIL colour deliberately: it is a hole in the evidence,
-  // and a neutral badge is what let it read as "covered".
   const nav = `<a href="#${id}" class="navlink ${cls}">${id} <span class="badge ${cls}">${verdict}</span></a>`;
   const html = `<section id="${id}"><h2>${id} <span class="badge ${cls}">${verdict}</span></h2><div class="persona">${esc(persona)}</div>${body}${verifyHtml}</section>`;
   return { nav, html, verdict };
 }
 
-// with --from the manifest isn't positional, so every positional is a scenario id
 const ids = fromArg ? positional : positional.slice(1);
 const wanted = ids.length ? ids : (existsSync(TDIR) ? readdirSync(TDIR).filter((d) => existsSync(path.join(TDIR, d))).sort() : []);
 if (wanted.length === 0) { console.error(`report: no scenario transcripts under ${TDIR}`); process.exit(2); }

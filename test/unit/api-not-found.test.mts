@@ -1,23 +1,9 @@
-// Unit tests for the public-API 404 → per-endpoint hint mapping (lib/api.mts),
-// Plan 89.
-//
-// A 404 used to fall through to the bare status line plus n8n's body. For a
-// single execution or a single workflow that line hides the two causes a user
-// can act on: the id is wrong (or pruned by n8n's execution retention), or the
-// workflow is gone / invisible to the key's project. Every other 404 keeps the
-// bare line — and the token `404` must survive everywhere, because
-// lib/datatables.mts matches `\b404\b` to say "the data-tables API is not
-// available".
-//
-// Driven through the real `N8nApi` against a node:http server that 404s
-// everything — no n8n, no Docker.
 import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
 import { N8nApi } from "../../lib/api.mts";
 
-/** Recognisable so a case can prove n8n's own body is still passed through. */
 const BODY = '{"code":404,"message":"sentinel-n8n-body"}';
 
 let server: http.Server;
@@ -30,7 +16,6 @@ before(async () => {
 });
 after(async () => { await new Promise<void>((r) => server.close(() => r())); });
 
-/** The rejected promise's message, so each case reads as one assertion. */
 async function refusal(call: Promise<unknown>): Promise<string> {
   try {
     await call;
@@ -40,8 +25,6 @@ async function refusal(call: Promise<unknown>): Promise<string> {
   }
 }
 
-// Loose by meaning, not by wording: the phrasing is the implementer's call.
-// "Not Found" alone is NOT the hint — it is n8n's status text, present today.
 const DOES_NOT_EXIST = /(does not|doesn't|no longer) exist/i;
 const RETENTION = /retention|prun/i;
 const WORKFLOW_CAUSES = /deleted/i;
@@ -66,10 +49,6 @@ describe("public API 404 → what the missing thing means (Plan 89)", () => {
     assert.doesNotMatch(msg, RETENTION, "the workflow hint is its own — one shared hint for both endpoints fails here");
   });
 
-  // Regression guards: green today, must stay green. Only the two by-id
-  // reads get a hint; a hint keyed on a path PREFIX would leak onto the list,
-  // the create (backup restore) and the data-table routes. The data-tables
-  // mapping keys on the 404 token, so it must survive everywhere.
   const bare: Array<[string, () => Promise<unknown>]> = [
     ["listDataTables", () => api.listDataTables()],
     ["getDataTableColumns", () => api.getDataTableColumns("t1")],

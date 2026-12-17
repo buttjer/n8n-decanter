@@ -1,14 +1,3 @@
-// Regression test for the stdio guard's handshake (lib/mcpconnect.mts).
-//
-// `initialize` was forwarded like any other message, so an unreachable instance
-// answered the HANDSHAKE with a JSON-RPC error: the MCP client gets no
-// serverInfo and tears the session down before a single tool call is made —
-// while the guard's own log line already said "connected to … — forwarding all
-// n8n MCP tools". The session must survive; the error belongs on the tool call
-// that actually needed the instance.
-//
-// The happy path (initialize forwarded, upstream session id captured and
-// replayed) is covered by test/guardproxy.mts against a live upstream.
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
@@ -18,7 +7,6 @@ import type { Log } from "../../lib/types.mts";
 
 const mcpStub = { authHeaders: async () => ({ authorization: "Bearer token" }), canRefresh: true } as unknown as McpClient;
 
-/** Drive the guard over pipes, collecting one JSON-RPC message per line. */
 function startStdio(host: string) {
   const input = new PassThrough();
   const output = new PassThrough();
@@ -59,7 +47,6 @@ function startStdio(host: string) {
 
 describe("stdio guard handshake with an unreachable instance", () => {
   it("answers initialize itself and reports the failure on the tool call instead", async () => {
-    // port 1 on loopback: nothing listens, so the forward fails fast
     const stdio = startStdio("http://127.0.0.1:1");
     stdio.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "test", version: "0" } } });
     const handshake = await stdio.next();
@@ -69,7 +56,6 @@ describe("stdio guard handshake with an unreachable instance", () => {
     assert.ok(handshake.result?.serverInfo, `the client needs a usable session: ${JSON.stringify(handshake)}`);
     assert.ok(handshake.result?.capabilities, "capabilities are part of a usable handshake");
 
-    // …and the failure surfaces where it belongs: the call that needs n8n.
     stdio.send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "search_workflows", arguments: {} } });
     const call = await stdio.next();
     assert.equal(call.id, 2);

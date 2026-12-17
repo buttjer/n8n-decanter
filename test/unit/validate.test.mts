@@ -1,5 +1,3 @@
-// Unit tests for the compliance guard (lib/validate.mts) against throwaway
-// temp dirs — pins every error/warning string that push/check/rename surface.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -13,12 +11,11 @@ after(() => rmSync(TMP, { recursive: true, force: true }));
 
 let seq = 0;
 interface Scaffold {
-  state?: string | null; // .decanter.json content; null = omit the file
-  workflow?: Partial<Workflow> | string | null; // object, raw string, or null = omit
-  files?: Record<string, string>; // extra files, relative to the dir
+  state?: string | null;
+  workflow?: Partial<Workflow> | string | null;
+  files?: Record<string, string>;
 }
 
-/** Build a workflow dir; defaults form a minimal compliant layout. */
 function scaffold({ state, workflow, files = {} }: Scaffold = {}): string {
   const dir = path.join(TMP, `wf-${seq++}`);
   mkdirSync(path.join(dir, "code"), { recursive: true });
@@ -95,13 +92,10 @@ describe("validateWorkflowDir", () => {
 
   it("errors on inline code in workflow.json", () => {
     const { errors } = validateWorkflowDir(scaffold({ workflow: { nodes: [codeNode("n2", "Main", "return [];")] } }));
-    assert.equal(errors.length, 2); // inline error + code/main.js becomes an orphan
+    assert.equal(errors.length, 2);
     assert.match(errors[0], /node "Main": inline code in workflow\.json — node code belongs in its own file/);
   });
 
-  // The two dangling-ref errors are usually rename fallout (n8n's `renameNode`
-  // MCP op rewrites name + connections only), and the halves are repaired in
-  // DIFFERENT places — so each message must route its own half (Plan 64).
   it("errors on a dangling $('…') reference in a node source file, routing the fix to the file", () => {
     const dir = scaffold({ files: { "code/main.js": "return $('Deleted Node').all();\n" } });
     const { errors } = validateWorkflowDir(dir);
@@ -119,8 +113,6 @@ describe("validateWorkflowDir", () => {
     assert.deepEqual(errors, [
       `node "Set": a parameter references $('Also Gone') — no node by that name (renamed? this is structure — fix it in n8n (updateNodeParameters over MCP, or the editor), not in workflow.json)`,
     ]);
-    // The parameter half must never be routed at the local file — push only
-    // ever sends jsCode, so a workflow.json edit greens this check on a lie.
     assert.doesNotMatch(errors[0], /then push\)/);
   });
 
@@ -133,15 +125,7 @@ describe("validateWorkflowDir", () => {
     ]);
   });
 
-  // Plan 35 field-test finding: an agent converted a node .js→.ts, ran `check`,
-  // read the green line as "done", and never pushed — so the code never reached
-  // n8n and .decanter.json still named the deleted .js.
   describe("unpushed local work", () => {
-    /**
-     * The exact post-conversion state: placeholder re-pointed to .ts, the .js
-     * deleted (leaving it behind would trip the orphan check — removing it is
-     * what made `check` green for the agent), state still recording the .js.
-     */
     const converted = () => {
       const dir = scaffold({
         workflow: { nodes: [{ id: "n2", name: "Main", type: "n8n-nodes-base.code", parameters: { jsCode: "//@file:code/main.ts" } }] },
@@ -156,8 +140,6 @@ describe("validateWorkflowDir", () => {
       assert.deepEqual(warnings, [
         `node "Main": .decanter.json still records code/main.js, but the placeholder now points at code/main.ts — push to register the change with n8n`,
       ]);
-      // MUST stay a warning: push runs this guard before it reconciles the map,
-      // so an error here would refuse the very command that heals the state.
       assert.deepEqual(errors, [], "a pending push is not a layout violation");
     });
 
@@ -206,13 +188,6 @@ describe("validateWorkflowDir", () => {
     ]);
   });
 
-  // Plan 61 D6 — a KNOWN BLIND SPOT, pinned so a blind round never has to
-  // discover it: decanter extracts `n8n-nodes-base.code` only. A workflow whose
-  // logic lives in n8n's legacy `function`/`functionItem` nodes pulls down with
-  // **zero code files and no warning at all** — unlike the Python case directly
-  // above, which at least says its source stays inline. This test asserts the
-  // silence on purpose. If extraction or a warning is ever added, it fails, and
-  // that is the point: change it deliberately, not by accident.
   it("says NOTHING about legacy function/functionItem nodes — the documented blind spot", () => {
     const dir = scaffold({
       state: JSON.stringify({ workflowId: "wf1", nodes: {} }),
@@ -223,8 +198,6 @@ describe("validateWorkflowDir", () => {
         ],
       },
     });
-    // …and an EMPTY code/ dir, which is what pulling such a workflow leaves
-    // behind: the scaffold's default node file would otherwise be an orphan.
     rmSync(path.join(dir, "code", "main.js"));
     const { errors, warnings } = validateWorkflowDir(dir);
     assert.deepEqual(errors, [], "legacy nodes are not a compliance failure — they are simply invisible");
@@ -253,9 +226,6 @@ describe("validateWorkflowDir", () => {
     assert.ok(errors.some((e) => /fixtures\/ dir is retired/.test(e)), errors.join("|"));
   });
 
-  // Plan 69: a watch save pushes ONE file, so it needs to know which errors are
-  // that file's. Attribution is built where the errors are produced — this pins
-  // both halves, because getting only one right is what made watch lax.
   describe("errorsByFile (what a single-file save may be blamed for)", () => {
     const twoNodes = {
       nodes: [
@@ -324,8 +294,6 @@ describe("validateNodeFile", () => {
     assert.match(errors[0], /code\/main\.js carries an @ts-n8n marker on its last line/);
   });
 
-  // Plan 84: line 1 is a push artifact in BOTH tiers — a .ts source that
-  // carries one would compile it into the artifact, below the real line 1.
   it("errors on a leading marker line, in .js and in .ts alike", () => {
     const line = `// n8n-decanter · code/main.js · do not edit here · @ts-n8n sha256:${"0".repeat(64)} · v0.10.1`;
     for (const file of ["code/main.js", "code/main.ts"]) {
@@ -336,13 +304,10 @@ describe("validateNodeFile", () => {
     }
   });
 
-  // Plan 24: a .js node that imports is bundled like a .ts node, so a legal
-  // import is no longer an error — and no standing "one-way" warning either.
   it("a legal .js import passes", () => {
     const dir = scaffold({
       files: {
         "decanter.config.json": JSON.stringify({ root: "./workflows", workflows: [] }),
-        // the import check is lexical: inside the sync dir, relative — legal
         "code/main.js": 'import { x } from "../shared/x";\nreturn [{ json: { x } }];\n',
       },
     });
@@ -351,8 +316,6 @@ describe("validateNodeFile", () => {
     assert.deepEqual(warnings, []);
   });
 
-  // The illegal set gives a .js node the same messages, and the same
-  // error/warning split, as a .ts node — one block runs both.
   it("a .js node and a .ts node get identical import findings", () => {
     const sources: Record<string, string> = {
       builtin: 'import { createHash } from "node:crypto";\nreturn [];\n',
@@ -369,7 +332,6 @@ describe("validateNodeFile", () => {
           files: { "decanter.config.json": JSON.stringify({ root: "./workflows", workflows: [] }), [file]: src },
         });
         const { errors, warnings } = validateNodeFile(dir, file);
-        // the file name differs by design; everything else must not
         const norm = (s: string) => s.replace(/code\/main\.(js|ts)/g, "code/main.<ext>").replace(dir, "<dir>");
         found[ext] = { errors: errors.map(norm), warnings: warnings.map(norm) };
       }
@@ -408,7 +370,6 @@ describe("validateNodeFile", () => {
     const dir = scaffold({
       state: JSON.stringify({ workflowId: "wf1", nodes: { n2: { file: "code/main.ts" } } }),
       files: {
-        // a sync root at the folder itself, so the escape check has a boundary
         "decanter.config.json": JSON.stringify({ root: "./workflows", workflows: [] }),
         "code/main.ts": 'import { a } from "../../../../elsewhere/a";\nimport { b } from "/abs/b";\nreturn [{ json: { a, b } }];\n',
       },
@@ -432,9 +393,6 @@ describe("validateNodeFile", () => {
   });
 });
 
-// Plan 64 task 3b: the same rule, applied to nodes from ANY source. The local
-// mirror and the instance's draft carry one workflow in two shapes — locally a
-// Code node's jsCode is a //@file: placeholder, remotely it is inline.
 describe("danglingNodeRefs", () => {
   const code = (name: string, jsCode: string) => ({ id: `c-${name}`, name, type: "n8n-nodes-base.code", parameters: { jsCode } }) as any;
   const set = (name: string, value: unknown) => ({ id: `s-${name}`, name, type: "n8n-nodes-base.set", parameters: { value } }) as any;

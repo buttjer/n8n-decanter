@@ -1,12 +1,3 @@
-// The `diff` verb (Plan 59) and the minimal unified line diff behind it
-// (plans/3 B). Zero deps by design (Plan 11's rule); classic LCS backtracking
-// is plenty at Code-node scale, with a size cutoff instead of a fancier
-// algorithm.
-//
-// `diff` is the `git diff` half of the old `status` verb: it shows the actual
-// changed LINES for every node that differs from the draft, and nothing else.
-// The summary half (`git status`) is `preflight`. Like `git diff` it is an
-// inspection view, not a gate — it always exits 0.
 import path from "node:path";
 import { isManagedSource } from "./compile.mts";
 import { getWorkflowDetails, type McpClient } from "./mcp.mts";
@@ -18,7 +9,6 @@ import type { Log } from "./types.mts";
 interface Op {
   tag: " " | "-" | "+";
   line: string;
-  /** 1-based position in a/b at the time this op is emitted. */
   aLine: number;
   bLine: number;
 }
@@ -26,16 +16,10 @@ interface Op {
 function toLines(s: string): string[] {
   if (s === "") return [];
   const lines = s.split("\n");
-  if (lines[lines.length - 1] === "") lines.pop(); // trailing newline is not a line
+  if (lines[lines.length - 1] === "") lines.pop();
   return lines;
 }
 
-/**
- * Unified-style diff of `a` (rendered as `-`) vs `b` (`+`), with `@@` hunk
- * headers and `context` unchanged lines around each change. Returns [] when
- * the inputs are line-identical. The hunk numbers are informational — this
- * diff is for reading, not for `patch`.
- */
 export function unifiedDiff(a: string, b: string, context = 2): string[] {
   const al = toLines(a);
   const bl = toLines(b);
@@ -43,7 +27,6 @@ export function unifiedDiff(a: string, b: string, context = 2): string[] {
   const m = bl.length;
   if (n * m > 4_000_000) return ["(diff too large to render — contents differ)"];
 
-  // dp[i][j] = LCS length of al[i..] vs bl[j..]
   const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
   for (let i = n - 1; i >= 0; i--) {
     for (let j = m - 1; j >= 0; j--) {
@@ -65,7 +48,6 @@ export function unifiedDiff(a: string, b: string, context = 2): string[] {
   const changed = ops.flatMap((op, idx) => (op.tag === " " ? [] : [idx]));
   if (changed.length === 0) return [];
 
-  // group changes whose context windows touch into hunks
   const hunks: Array<[number, number]> = [];
   let start = Math.max(0, changed[0] - context);
   let end = Math.min(ops.length - 1, changed[0] + context);
@@ -90,12 +72,10 @@ export function unifiedDiff(a: string, b: string, context = 2): string[] {
   return out;
 }
 
-/** A node whose local build differs from the draft — the only thing `diff` prints. */
 function isDifferent(node: NodeSync): boolean {
   return node.state !== "in-sync";
 }
 
-/** One node's state headline; the line diff (when there is one) follows it. */
 function headline(node: NodeSync): { level: "info" | "warn" | "error"; text: string } {
   switch (node.state) {
     case "unknown-locally":
@@ -111,14 +91,6 @@ function headline(node: NodeSync): { level: "info" | "warn" | "error"; text: str
   }
 }
 
-/**
- * Print the per-node line diffs between local code and the n8n draft. For `.ts`
- * nodes the local side is the **compiled** JS — the exact bytes `push` would
- * send, and the same bodies the sync hashes compare.
- *
- * Always exits 0 (the caller sets no exit code): this is `git diff`, not a
- * gate. `preflight` is the gate.
- */
 export async function diffWorkflow(mcp: McpClient, root: string, id: string, log: Log): Promise<void> {
   const remote = await getWorkflowDetails(mcp, id);
   const dir = findWorkflowDir(root, id, log);
@@ -136,8 +108,6 @@ export async function diffWorkflow(mcp: McpClient, root: string, id: string, log
   }
 
   for (const node of changed) {
-    // Replay this node's captured compileNode warnings before its line — they
-    // are about the very build being diffed.
     for (const w of node.warnings ?? []) log.warn(w);
     const { level, text } = headline(node);
     log[level](`  ${node.name}: ${text}`);

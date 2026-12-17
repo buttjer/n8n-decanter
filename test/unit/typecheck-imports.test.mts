@@ -16,14 +16,11 @@ import { after, describe, it } from "node:test";
 
 const execFile = promisify(execFileCb);
 const SCRIPT = fileURLToPath(new URL("../../scripts/typecheck.mts", import.meta.url));
-// The SCAFFOLDED tsconfig, verbatim — dropping the option from the template
-// must fail here, not just in a user's sync dir months later.
 const TEMPLATE_TSCONFIG = fileURLToPath(new URL("../../template/tsconfig.json.example", import.meta.url));
 
 const TMP = mkdtempSync(path.join(os.tmpdir(), "decanter-typecheck-imports-"));
 after(() => rmSync(TMP, { recursive: true, force: true }));
 
-/** A sync dir with the scaffolded tsconfig, a shared helper, and one node file. */
 function project(name: string, nodeSource: string, nodeFile = "node.ts"): string {
   const proj = path.join(TMP, name);
   mkdirSync(path.join(proj, "shared"), { recursive: true });
@@ -64,9 +61,6 @@ describe("helper imports in node files", () => {
     assert.doesNotMatch(out, /TS2307|TS5097/, out);
   });
 
-  // Plan 24: a .js node may import the same helpers. The editor parity half
-  // already holds — the scaffolded tsconfig has checkJs, and the wrapper treats
-  // a .js node file like a .ts one — so these pin it rather than build it.
   it("typechecks a .js node that imports a shared helper (top-level return allowed)", async () => {
     const proj = project("js-import", 'import { total } from "../../../shared/money";\n\nreturn [{ json: { total: total([1, 2]) } }];\n', "node.js");
     const { code, out } = await typecheck(proj);

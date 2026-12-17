@@ -6,27 +6,10 @@ import { findWorkflowDir, listWorkflowDirs } from "./state.mts";
 import type { Execution, Log, Workflow } from "./types.mts";
 
 export const EXECUTIONS_DIR = "executions";
-/**
- * Committed, hand-editable **scenarios** (Plan 7 task 6, renamed Plan 37) —
- * named, full-workflow pin-data sets created by `scenario create` from a
- * captured execution (or scaffolded from the workflow's schemas), with any gap
- * nodes flagged for filling. Tracked in git (unlike gitignored `executions/`),
- * so replays are reproducible for teammates and CI. Selected explicitly by slug
- * (`preflight --simulate --scenario <slug>`), not auto-preferred.
- */
 export const SCENARIOS_DIR = "scenarios";
-/** Pre-Plan-37 dir name for scenarios; auto-migrated to `scenarios/` on any verb that touches it. */
 export const LEGACY_MOCKS_DIR = "mocks";
-/** Retired per-node pin dir (the old `--pin` flag); a leftover one is now a hard error naming the replacement. */
 export const LEGACY_FIXTURES_DIR = "fixtures";
 
-/**
- * Auto-migrate a workflow folder's pre-Plan-37 `mocks/` dir to `scenarios/`
- * (Plan 37 fold decision: the dir rename is automatic, separate from the
- * verb/flag spelling change). Plain `renameSync` — the pull/push/watch
- * auto-commit records it as a git rename, preserving history. Refuses when both
- * dirs exist (a manual merge is needed). No-op when there's no legacy dir.
- */
 export function migrateScenariosDir(dir: string, log: Log): void {
   const legacy = path.join(dir, LEGACY_MOCKS_DIR);
   if (!existsSync(legacy)) return;
@@ -41,12 +24,6 @@ export function migrateScenariosDir(dir: string, log: Log): void {
   log.info(`migrated ${LEGACY_MOCKS_DIR}/ -> ${SCENARIOS_DIR}/ (mock -> scenario)`);
 }
 
-/**
- * Hard-error on a leftover `fixtures/` dir (Plan 37 fold decision 1: no
- * deprecation read-path). The old `--pin` flag and per-node `fixtures/` are removed;
- * their role is absorbed by self-contained scenarios. Names the replacement.
- * No-op when there's no `fixtures/` dir with `.json` files in it.
- */
 export function assertNoLegacyFixtures(dir: string): void {
   const fx = path.join(dir, LEGACY_FIXTURES_DIR);
   if (!existsSync(fx)) return;
@@ -57,14 +34,6 @@ export function assertNoLegacyFixtures(dir: string): void {
   );
 }
 
-/**
- * The newest captured execution id in a workflow folder's `executions/` dir, or
- * null when none are captured. n8n execution ids are incrementing integers, so
- * "newest" is the highest numeric filename; non-numeric files are ignored. Lets
- * preflight's simulate stage / `scenario create` (and the picker, which can't supply an id) default
- * to the latest capture. Scenarios are slug-named, not "latest"-ordered, so
- * they're chosen explicitly and don't participate here.
- */
 export function latestCaptureId(dir: string): string | null {
   const outDir = path.join(dir, EXECUTIONS_DIR);
   if (!existsSync(outDir)) return null;
@@ -76,14 +45,6 @@ export function latestCaptureId(dir: string): string | null {
   return best === null ? null : String(best);
 }
 
-/**
- * Warn when fetched executions ran a *published* version that differs from the
- * local draft (`workflow.json`'s `versionId`) — the captured data may not match
- * the code you're now editing (PLAN.md's "convenience data, not ground truth"
- * caveat, enforced). A warning, not an error: the data is still useful. Deduped
- * by version so a page of same-version executions warns once; silent when the
- * draft version or the execution version is unavailable (defensive).
- */
 export function warnStaleCaptures(dir: string, executions: Execution[], log: Log): void {
   const wfFile = path.join(dir, "workflow.json");
   if (!existsSync(wfFile)) return;
@@ -91,7 +52,7 @@ export function warnStaleCaptures(dir: string, executions: Execution[], log: Log
   try {
     draft = (JSON.parse(readFileSync(wfFile, "utf8")) as Workflow).versionId;
   } catch {
-    return; // unparsable workflow.json — nothing to compare against
+    return;
   }
   if (typeof draft !== "string") return;
   const stale = new Set<string>();
@@ -103,13 +64,6 @@ export function warnStaleCaptures(dir: string, executions: Execution[], log: Log
   }
 }
 
-/**
- * Materialize execution JSON under `<workflow>/executions/`. The dir is made
- * self-ignoring via an `executions/.gitignore` containing `*` — execution
- * data can hold credentials/PII and sits inside the commit-on-pull/push
- * pathspec, so it must never reach git regardless of the sync dir's root
- * .gitignore (which init scaffolds, but pre-existing dirs won't have).
- */
 function writeExecutionFiles(dir: string, executions: Execution[], log: Log): void {
   const outDir = path.join(dir, EXECUTIONS_DIR);
   mkdirSync(outDir, { recursive: true });
@@ -121,7 +75,6 @@ function writeExecutionFiles(dir: string, executions: Execution[], log: Log): vo
   }
 }
 
-/** Fetch recent executions of one workflow into its `executions/` dir. */
 export async function fetchExecutions(
   api: N8nApi,
   root: string,
@@ -141,10 +94,6 @@ export async function fetchExecutions(
   log.ok(`${executions.length} execution${executions.length === 1 ? "" : "s"} -> ${path.relative(process.cwd(), path.join(dir, EXECUTIONS_DIR))} (gitignored — temp data, "executions clean" removes it)`);
 }
 
-/**
- * Fetch one execution by its (numeric) id. The execution's own `workflowId`
- * decides the target folder — no workflow ref needed on the CLI.
- */
 export async function fetchExecutionById(api: N8nApi, root: string, executionId: string, log: Log): Promise<void> {
   const exec = await api.getExecution(executionId);
   const workflowId = typeof exec.workflowId === "string" ? exec.workflowId : undefined;
@@ -156,10 +105,6 @@ export async function fetchExecutionById(api: N8nApi, root: string, executionId:
   log.ok(`execution ${executionId} -> ${path.relative(process.cwd(), path.join(dir, EXECUTIONS_DIR))}`);
 }
 
-/**
- * Delete `executions/` dirs — for the given workflow ids, or every pulled
- * workflow when none are given. Offline; missing dirs are fine.
- */
 export function cleanExecutions(root: string, workflowIds: string[], log: Log): void {
   const dirs = workflowIds.length > 0
     ? workflowIds.map((id) => {

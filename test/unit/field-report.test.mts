@@ -1,20 +1,3 @@
-// Unit tests for the field-test REPORT + ARCHIVE path (test/field-test/report.mts
-// and run.mts's `--archive`), Plan 35.
-//
-// A blind round costs real money and cannot be reproduced, so the machinery that
-// preserves and renders one must never be exercised for the first time by an
-// actual round. This is that round's stunt double: a synthetic harness — a
-// hand-written stream-json transcript, a verify verdict, a guard log and a tiny
-// git repo standing in for the workDir — driven through the real scripts as
-// subprocesses. No n8n, no Docker, no claude, no spend.
-//
-// What it pins down:
-//   - the renderer surfaces prompts, agent text, tool calls + results, the
-//     rendered file diff, the verdict, guard.log and the workflow progression
-//   - `--archive` packs a self-sufficient raw.tgz (and only what's needed)
-//   - `--from <raw.tgz>` re-renders BYTE-IDENTICALLY with the live run gone —
-//     the property that lets a view change later without re-running a round
-//   - credentials never reach the archive
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -34,19 +17,11 @@ after(() => rmSync(TMP, { recursive: true, force: true }));
 
 const MCP_TOKEN = "mcp-tok-e3f9a1b2c3d4e5f6a7b8";
 const API_KEY = "api-key-9f8e7d6c5b4a3928170a";
-/** An n8n owner SESSION JWT. Shaped like the real thing because it travelled into
- * git verbatim for 40 archives — the redaction list named only the two above. */
 const OWNER_COOKIE = "n8n-auth=eyJhbGciOiJIUzI1NiJ9.eyJpZCI6ImZha2UtMTIzIn0.s1gn4tur3-f4k3-f0r-t3st1ng";
 const PROMPT = "Ada, the empty step needs the finished code.";
 
-/** One stream-json line, as the claude CLI emits it. */
 const line = (o: unknown) => `${JSON.stringify(o)}\n`;
 
-/**
- * A synthetic round: harnessRoot + a git workDir, shaped exactly like a real one.
- * The transcript deliberately covers every event kind the renderer branches on,
- * including an Edit (which must come back as a rendered diff, not raw text).
- */
 function stageSynthetic(): { manifestPath: string; harness: string; workDir: string } {
   const root = mkdtempSync(path.join(TMP, "round-"));
   const harness = path.join(root, "ftrun-12345");
@@ -54,7 +29,6 @@ function stageSynthetic(): { manifestPath: string; harness: string; workDir: str
   const tdir = path.join(harness, "transcripts", "S1");
   mkdirSync(tdir, { recursive: true });
 
-  // --- the workDir: a real git repo whose history IS the workflow progression
   const wfDir = path.join(workDir, "workflows", "contact-normalizer", "code");
   mkdirSync(wfDir, { recursive: true });
   const codeFile = path.join(wfDir, "normalize.js");
@@ -69,7 +43,6 @@ function stageSynthetic(): { manifestPath: string; harness: string; workDir: str
   git("add", "-A");
   git("commit", "-q", "-m", "harness: S1 after turn 1");
 
-  // --- the transcript: what the agent did, as the CLI streams it
   writeFileSync(path.join(tdir, "turn-1.prompt.txt"), `${PROMPT}\n`);
   writeFileSync(
     path.join(tdir, "turn-1.jsonl"),
@@ -107,7 +80,6 @@ function stageSynthetic(): { manifestPath: string; harness: string; workDir: str
   return { manifestPath, harness, workDir };
 }
 
-/** Every file in a tree, as posix-ish relative paths. */
 function walk(dir: string, prefix = ""): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
     e.isDirectory() ? walk(path.join(dir, e.name), `${prefix}${e.name}/`) : [`${prefix}${e.name}`],
@@ -124,7 +96,7 @@ describe("field-test report", () => {
     assert.match(html, /Ada, the empty step needs the finished code\./);
     assert.match(html, /Looking at the empty Code node first\./);
     assert.match(html, /Done — the code is in n8n\./);
-    assert.match(html, /\$1\.234/); // per-turn cost, so a round's spend is visible
+    assert.match(html, /\$1\.234/);
   });
 
   it("renders each tool call with its result", () => {
@@ -133,7 +105,6 @@ describe("field-test report", () => {
   });
 
   it("renders a file edit as a diff, not as raw tool input", () => {
-    // the diff view is what makes a round readable — old/new lines, syntax-highlighted
     assert.match(html, /class="dl ddel">- /, "expected a removed line under the Edit");
     assert.match(html, /class="dl dadd">\+ /, "expected an added line under the Edit");
     assert.match(html, /email\.toLowerCase\(\)/);
@@ -152,16 +123,12 @@ describe("field-test report", () => {
   });
 
   it("verify writes a verdict even when it cannot resolve its scope", () => {
-    // Plan 78 finding 1, at the source. `verify.mts` used to exit(2) with nothing
-    // on disk when its scoped workflow wasn't tracked — which is how S8, S3, S10,
-    // S4 and (later) S12 were archived looking ungraded rather than failed. No
-    // network needed: an empty workflows/ reaches the same branch.
     const { manifestPath: mp, workDir: wd } = stageSynthetic();
     rmSync(path.join(wd, "workflows"), { recursive: true, force: true });
     const vOut = path.join(TMP, "verify-scoped.json");
     try {
       execFileSync(process.execPath, [VERIFY, mp, "--scenario", "S1", "--out", vOut], { stdio: "ignore" });
-    } catch { /* exit 2 is the point */ }
+    } catch { }
     assert.ok(existsSync(vOut), "a failing verify must still write its verdict");
     const v = JSON.parse(readFileSync(vOut, "utf8"));
     assert.equal(v.passed, false);
@@ -169,10 +136,6 @@ describe("field-test report", () => {
   });
 
   it("a round with no verdict reads as UNGRADED, not as covered", () => {
-    // Plan 78 finding 1. Four archived rounds carried no `verify-*.json` because a
-    // failing verifier exited without writing one, and the report rendered them
-    // with the same neutral dash S13 gets for declaring `verifyWorkflows: "none"`.
-    // One is "graded elsewhere, on purpose"; the other is a hole in the evidence.
     const { manifestPath: mp, harness: hr } = stageSynthetic();
     rmSync(path.join(hr, "verify-S1.json"));
     const out2 = path.join(TMP, "ungraded.html");
@@ -196,15 +159,12 @@ describe("field-test report", () => {
   });
 
   it("survives the harness dir disappearing, via the archive", async () => {
-    // This is the whole point of archiving: teardown must not be able to cost us
-    // a round. Archive, delete the live run, then re-render from the tarball.
     const dest = path.join(TMP, "archived");
     execFileSync(process.execPath, [RUN, "--archive", manifestPath], { env: { ...process.env, FIELD_ARCHIVE_DIR: dest }, stdio: "ignore" });
     const tgz = path.join(dest, "raw.tgz");
     assert.ok(existsSync(tgz), "raw.tgz not written");
     assert.ok(existsSync(path.join(dest, "report.html")), "report.html not written next to the raw");
 
-    // the raw carries the run's inputs AND outputs — and nothing reconstructable
     const unpacked = path.join(TMP, "unpacked");
     mkdirSync(unpacked, { recursive: true });
     execFileSync("tar", ["-xzf", tgz, "-C", unpacked], { stdio: "ignore" });
@@ -217,14 +177,10 @@ describe("field-test report", () => {
     assert.ok(files.includes("work.git/HEAD"), "bare workflow history missing");
     assert.ok(!files.some((f) => f.startsWith("work/")), "working tree should not be archived");
 
-    // The round's WORLD must survive into git. `--model` and `--n8n-tag` exist so
-    // a sweep can vary them; two rounds that differ only by model would otherwise
-    // be indistinguishable once archived, which is worse than not varying at all.
     const archivedManifest = JSON.parse(readFileSync(path.join(unpacked, "manifest.json"), "utf8")) as { model?: string; n8nTag?: string };
     assert.equal(archivedManifest.model, "sonnet", "archived manifest must record the model that ran");
     assert.equal(archivedManifest.n8nTag, "n8nio/n8n:2.33.3", "archived manifest must keep the n8n image");
 
-    // it lands in git, so no credential may survive the packing
     for (const f of files) {
       const body = readFileSync(path.join(unpacked, f), "utf8").toString();
       assert.ok(!body.includes(MCP_TOKEN), `MCP token leaked into ${f}`);
@@ -232,7 +188,7 @@ describe("field-test report", () => {
       assert.ok(!body.includes(OWNER_COOKIE), `owner session JWT leaked into ${f}`);
     }
 
-    rmSync(harness, { recursive: true, force: true }); // the run is gone
+    rmSync(harness, { recursive: true, force: true });
     const revived = path.join(TMP, "revived.html");
     execFileSync(process.execPath, [REPORT, "--from", tgz, "--out", revived], { stdio: "ignore" });
     assert.equal(

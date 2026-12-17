@@ -1,7 +1,6 @@
 import { getCollection } from "astro:content";
 import { href } from "./url";
 
-/** Sidebar groups, keyed by content subdirectory, in display order. */
 const GROUPS: Record<string, { label: string; order: number }> = {
   "getting-started": { label: "Getting started", order: 1 },
   cli: { label: "CLI reference", order: 2 },
@@ -21,7 +20,6 @@ export interface NavGroup {
   items: NavItem[];
 }
 
-/** All docs pages in sidebar order, grouped — also the prev/next order. */
 export async function docsNav(): Promise<NavGroup[]> {
   const entries = await getCollection("docs");
   const groups = new Map<string, { order: number; label: string; items: { order: number; item: NavItem }[] }>();
@@ -43,7 +41,6 @@ export async function docsNav(): Promise<NavGroup[]> {
     }));
 }
 
-/** Flattened sidebar order, for prev/next links. */
 export async function flatDocs(): Promise<NavItem[]> {
   return (await docsNav()).flatMap((g) => g.items);
 }

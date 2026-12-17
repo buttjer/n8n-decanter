@@ -1,39 +1,12 @@
 #!/usr/bin/env node
-// Docs-surface drift guardrail (Plan 40). A mechanical, offline CI check that
-// proves the CLI's *command surface* is reflected across the three doc
-// surfaces — the README `## Commands` table, the `docs/cli/*` pages, and
-// `docs/cli/overview.md` — and that no doc/template ships a copy-paste-broken
-// verb-last command. It catches the CROSS-PR drift the in-PR AGENTS.md rule
-// can't: a behavior lands in one PR and its docs lag in another, and because
-// they touch different files git merges both cleanly and flags nothing.
-//
-// STRUCTURAL, NOT SEMANTIC. This proves every verb has a home on each surface
-// and that documented commands are runnable as written. It does NOT judge
-// whether a flag's *prose* is current — that stays human/agent review (and the
-// periodic audit that produced Plan 39). A green check means "no structural
-// drift", never "docs are fully up to date".
-//
-// Source of truth: the verb sets are parsed straight from `n8n-decanter.mts`
-// (regex over the `new Set([...])` literals — no import/execution), so the
-// check self-updates when a verb is added or removed; the surfaces then have
-// to follow or CI stays red, which is the point. The only thing a verb
-// rename/retire must touch here beyond the CLI's own verb set is the small
-// maintained map below (NAMESPACE_PAGES / SHARED_PAGES); forget it and the
-// check fails loudly.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = path.resolve(fileURLToPath(new URL(".", import.meta.url)), "..");
 
-// ── The maintained map (the only manual touch a verb change needs here) ──────
-//
-// Internal verbs with no user-facing doc page — skipped by the parity checks.
 export const INTERNAL_VERBS = new Set(["help", "__complete"]);
 
-// Namespaced verbs → the `docs/cli/*` page(s) that document them. The sub-verbs
-// (`scenario create`/`check`, `backup create`/`restore`/`list`, `node run`,
-// `mcp connect`/`serve`) share their parent's page(s).
 export const NAMESPACE_PAGES: Record<string, string[]> = {
   node: ["node-run.md"],
   scenario: ["scenario.md"],
@@ -41,56 +14,27 @@ export const NAMESPACE_PAGES: Record<string, string[]> = {
   mcp: ["mcp-connect.md", "mcp-serve.md"],
 };
 
-// Verbs documented on another verb's page (no page of their own). The README
-// and `docs/cli/publish.md` document "publish / unpublish" together.
 export const SHARED_PAGES: Record<string, string> = {
   unpublish: "publish.md",
 };
 
-// `docs/cli/*` pages that map to no single verb — exempt from the reverse
-// (page → verb) orphan check.
 export const NON_VERB_PAGES = new Set(["overview.md"]);
 
-// Known-intentional `n8n-decanter <non-verb> <verb>` occurrences the verb-last
-// scan (check 5) must NOT flag. Keep this tiny; comment every entry. Key is
-// "<repo-relative-file>::<bareTok1> <bareTok2>" so an exemption can never leak
-// across files. A genuinely broken verb-last command anywhere else stays a
-// hard failure.
 export const VERB_LAST_EXEMPT = new Set([
-  // overview.md teaches verb-first grammar by SHOWING the rejected verb-last
-  // form (`n8n-decanter wf123 push` errors with *unknown verb*).
   "docs/cli/overview.md::wf123 push",
-  // Completion-script header comments — prose ("the zsh/bash completion for
-  // n8n-decanter"), not a runnable command.
   "n8n-decanter.mts::zsh completion",
   "n8n-decanter.mts::bash completion",
 ]);
 
-// Links in `docs/**` the deploy-base scan (check 6) must NOT flag. Same shape
-// and same discipline as VERB_LAST_EXEMPT: key is "<repo-relative-file>::<href>",
-// keep it tiny, comment every entry. A doc that genuinely has to name the live
-// site (rather than link within it) belongs here, not in a loosened rule.
 export const DOC_LINK_EXEMPT = new Set<string>([
-  // (empty — no doc has needed to hardcode the deploy target yet)
 ]);
 
-// ── Verb-set parsing (regex over the CLI's `new Set([...])` literals) ────────
-
-/** Parse a `const <name> = new Set([...])` string-literal set from CLI source. */
 export function parseSet(source: string, name: string): string[] {
   const m = source.match(new RegExp(`const ${name} = new Set\\(\\[([^\\]]*)\\]\\)`));
   if (!m) throw new Error(`check-docs-surface: could not parse ${name} from n8n-decanter.mts`);
   return [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
 }
 
-/**
- * The namespace names the CLI actually declares, derived from the
- * `const <NS>_VERBS = new Set(...)` sub-verb sets (lower-cased). Excludes the
- * top-level `VERBS` (no underscore, so it never matches) and `REF_VERBS` (a
- * behavioural subset of top-level verbs, not a namespace). Deriving this from
- * source — rather than hard-coding it — is what makes a NEW namespace fail the
- * map-consistency check loudly instead of slipping through undocumented.
- */
 export function parseNamespaces(source: string): string[] {
   return [...source.matchAll(/const (\w+)_VERBS = new Set\(/g)]
     .map((m) => m[1])
@@ -99,11 +43,8 @@ export function parseNamespaces(source: string): string[] {
 }
 
 export type VerbModel = {
-  /** User-facing top-level verbs (VERBS minus INTERNAL_VERBS). */
   userVerbs: string[];
-  /** Every top-level verb, incl. internal — the legal leading-token set. */
   allTopVerbs: Set<string>;
-  /** Declared namespaces (node/scenario/backup/mcp). */
   namespaces: string[];
 };
 
@@ -116,23 +57,14 @@ export function buildVerbModel(cliSource: string): VerbModel {
   };
 }
 
-/** The `docs/cli/*` page(s) that must document a given user-facing verb. */
 export function expectedPagesForVerb(verb: string): string[] {
   if (verb in NAMESPACE_PAGES) return NAMESPACE_PAGES[verb];
   if (verb in SHARED_PAGES) return [SHARED_PAGES[verb]];
   return [`${verb}.md`];
 }
 
-// ── The checks (pure over provided content — driven by unit tests) ───────────
-
 export type Violation = { check: string; message: string };
 
-/**
- * Map consistency: every declared namespace must have a page mapping, and no
- * map entry may point at a retired verb. This is the guardrail that makes the
- * maintained map self-policing — add a namespace verb and forget the map, and
- * this fails with the exact fix.
- */
 export function checkMapConsistency(model: VerbModel): Violation[] {
   const out: Violation[] = [];
   for (const ns of model.namespaces) {
@@ -154,7 +86,6 @@ export function checkMapConsistency(model: VerbModel): Violation[] {
   return out;
 }
 
-/** Check 1 — every user-facing verb has its `docs/cli/*` page(s). */
 export function checkVerbToPage(model: VerbModel, actualPages: Set<string>): Violation[] {
   const out: Violation[] = [];
   for (const verb of model.userVerbs) {
@@ -167,7 +98,6 @@ export function checkVerbToPage(model: VerbModel, actualPages: Set<string>): Vio
   return out;
 }
 
-/** Check 2 — every `docs/cli/*.md` page maps back to a live verb (no orphans). */
 export function checkPageToVerb(model: VerbModel, actualPages: Set<string>): Violation[] {
   const claimed = new Set<string>(NON_VERB_PAGES);
   for (const verb of model.userVerbs) for (const p of expectedPagesForVerb(verb)) claimed.add(p);
@@ -183,12 +113,10 @@ export function checkPageToVerb(model: VerbModel, actualPages: Set<string>): Vio
   return out;
 }
 
-/** All backtick-delimited code spans on a line. */
 function codeSpans(line: string): string[] {
   return [...line.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
 }
 
-/** The `## Commands` section of the README (up to the next `## ` heading). */
 export function readmeCommandsSection(readme: string): string {
   const lines = readme.split("\n");
   const start = lines.findIndex((l) => /^##\s+Commands\b/.test(l));
@@ -203,13 +131,6 @@ export function readmeCommandsSection(readme: string): string {
   return lines.slice(start, end).join("\n");
 }
 
-/**
- * Check 3 — every user-facing verb has a row in the README `## Commands` table.
- * A verb is present iff some code span in that section leads with it (the span
- * equals the verb or starts with "<verb> ") — matching the first column's
- * `` `push [workflow…]` `` / `` `scenario create` `` / `` `unpublish …` `` cells
- * without false-matching a verb name buried mid-description.
- */
 export function checkVerbInReadme(model: VerbModel, readme: string): Violation[] {
   const section = readmeCommandsSection(readme);
   const spans = section.split("\n").flatMap(codeSpans);
@@ -223,12 +144,10 @@ export function checkVerbInReadme(model: VerbModel, readme: string): Violation[]
   return out;
 }
 
-/** Fully escape a string for safe interpolation into a RegExp. */
 function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** Check 4 — every user-facing verb is listed in `docs/cli/overview.md`. */
 export function checkVerbInOverview(model: VerbModel, overview: string): Violation[] {
   const out: Violation[] = [];
   for (const verb of model.userVerbs) {
@@ -240,25 +159,12 @@ export function checkVerbInOverview(model: VerbModel, overview: string): Violati
   return out;
 }
 
-// ── Check 5 — verb-last command scan ─────────────────────────────────────────
-
-/** Strip wrapping punctuation, keeping inner word chars + dashes; lower-case. */
 function bareToken(t: string): string {
   return t.replace(/^[^A-Za-z0-9-]+/, "").replace(/[^A-Za-z0-9-]+$/, "").toLowerCase();
 }
 
 export type ScanInput = { file: string; text: string };
 
-/**
- * Check 5 — flag copy-paste-broken verb-last commands (the Plan 39 bug class).
- * Scan for `n8n-decanter <tok1> <tok2>` where tok2 is a known top-level verb
- * and tok1 is NOT (a verb, or a `-`/`--`flag). The CLI is strictly verb-first,
- * so `n8n-decanter <workflow> push` / `n8n-decanter wf scenario` fail with
- * *unknown verb* when followed — while the correct `n8n-decanter push <wf>`
- * passes because tok1 (`push`) is a verb, and `n8n-decanter scenario create`
- * passes because tok2 (`create`) is not a top-level verb. Placeholders
- * (`<workflow>`, `"<name>"`, `$VAR`, real slugs) in tok1 are exactly the bug.
- */
 export function scanVerbLast(inputs: ScanInput[], model: VerbModel): Violation[] {
   const out: Violation[] = [];
   for (const { file, text } of inputs) {
@@ -267,18 +173,14 @@ export function scanVerbLast(inputs: ScanInput[], model: VerbModel): Violation[]
       const tokens = lines[ln].split(/\s+/);
       for (let i = 0; i < tokens.length - 2; i++) {
         if (bareToken(tokens[i]) !== "n8n-decanter") continue;
-        // Skip JSON/config string values (`"command": "n8n-decanter", "args":
-        // ["mcp", "connect"]`) — a self-quoted program name is never a shell
-        // command head; real copy-paste commands live in code fences/inline
-        // code, where the program name isn't individually double-quoted.
         if (/"n8n-decanter"/.test(tokens[i])) continue;
         const rawTok1 = tokens[i + 1];
         const tok1 = bareToken(rawTok1);
         const tok2 = bareToken(tokens[i + 2]);
-        if (!model.allTopVerbs.has(tok2)) continue; // tok2 must be a real leading verb
-        if (rawTok1.startsWith("-")) continue; // a global flag may precede the verb
-        if (model.allTopVerbs.has(tok1)) continue; // verb-first — correct, tok2 is just an arg
-        if (VERB_LAST_EXEMPT.has(`${file}::${tok1} ${tok2}`)) continue; // intentional / prose
+        if (!model.allTopVerbs.has(tok2)) continue;
+        if (rawTok1.startsWith("-")) continue;
+        if (model.allTopVerbs.has(tok1)) continue;
+        if (VERB_LAST_EXEMPT.has(`${file}::${tok1} ${tok2}`)) continue;
         out.push({
           check: "verb-last",
           message: `${file}:${ln + 1} — 'n8n-decanter ${tok1} ${tok2}' is verb-last (rejected as *unknown verb*); write it verb-first: 'n8n-decanter ${tok2} ${tok1}'`,
@@ -289,20 +191,8 @@ export function scanVerbLast(inputs: ScanInput[], model: VerbModel): Violation[]
   return out;
 }
 
-// ── Check 6 — deploy-base leakage in docs links ──────────────────────────────
-
 export type SiteConfig = { site: string; base: string };
 
-/**
- * Pull the site's deploy target out of `website/astro.config.mjs` — the two
- * `process.env.X ?? "default"` lines that define where the site is published.
- * Regex, not import: this script stays offline and dependency-free, and the
- * config pulls in the whole Astro toolchain.
- *
- * Returns null when either default is missing. The caller turns that into a
- * VIOLATION rather than skipping check 6 — a config rename must fail loudly,
- * because a scan that silently stops scanning reads exactly like a clean one.
- */
 export function parseSiteConfig(astroConfigSource: string): SiteConfig | null {
   const grab = (envVar: string): string | null =>
     new RegExp(`process\\.env\\.${envVar}\\s*\\?\\?\\s*["']([^"']+)["']`).exec(astroConfigSource)?.[1] ?? null;
@@ -311,12 +201,11 @@ export function parseSiteConfig(astroConfigSource: string): SiteConfig | null {
   return site && base ? { site, base: base.replace(/\/$/, "") } : null;
 }
 
-/** Every link target in a Markdown file: inline, reference-style, and raw HTML. */
 function extractHrefs(text: string): { href: string; line: number }[] {
   const patterns = [
-    /\]\(\s*([^)\s]+)/g, // [text](href) — stops at whitespace, so titles are excluded
-    /^\s*\[[^\]]+\]:\s*(\S+)/gm, // [label]: href
-    /href\s*=\s*["']([^"']+)["']/g, // <a href="...">
+    /\]\(\s*([^)\s]+)/g,
+    /^\s*\[[^\]]+\]:\s*(\S+)/gm,
+    /href\s*=\s*["']([^"']+)["']/g,
   ];
   const out: { href: string; line: number }[] = [];
   for (const re of patterns) {
@@ -327,22 +216,6 @@ function extractHrefs(text: string): { href: string; line: number }[] {
   return out;
 }
 
-/**
- * Check 6 — no doc may name the deploy target in a link.
- *
- * `docs/**` is host-agnostic on purpose: authors write `/docs/cli/push/`, and
- * the Sätteri `base-links` plugin in `website/astro.config.mjs` prefixes the
- * deploy base at build time. Both ways of short-circuiting that are bugs, and
- * neither one is visible in a build that passes:
- *
- *   - `/n8n-decanter/docs/...` — the base written by hand. Double-prefixes the
- *     day the site moves to a custom domain (base `/`), and the plugin skips it.
- *   - `https://buttjer.github.io/...` — the whole origin nailed down. Survives a
- *     domain move as a link to the OLD site, and sends PR previews to production.
- *
- * The rule this enforces is one line: write the site-root path, let the build
- * say where the site is. External links, anchors and relative paths pass.
- */
 export function scanDocLinks(inputs: ScanInput[], config: SiteConfig | null): Violation[] {
   if (!config) {
     return [
@@ -383,7 +256,7 @@ export function scanDocLinks(inputs: ScanInput[], config: SiteConfig | null): Vi
       try {
         host = /^[a-z][a-z0-9+.-]*:\/\//i.test(href) ? new URL(href).host.toLowerCase() : null;
       } catch {
-        host = null; // not a parseable absolute URL — nothing to compare
+        host = null;
       }
       if (host === siteHost) {
         out.push({
@@ -395,8 +268,6 @@ export function scanDocLinks(inputs: ScanInput[], config: SiteConfig | null): Vi
   }
   return out;
 }
-
-// ── I/O + orchestration (not unit-tested; drives the pure checks above) ───────
 
 function walk(dir: string): string[] {
   if (!fs.existsSync(dir)) return [];
@@ -412,7 +283,6 @@ function walk(dir: string): string[] {
 const rel = (p: string) => path.relative(REPO_ROOT, p);
 const read = (p: string) => fs.readFileSync(p, "utf8");
 
-/** Text files to feed the verb-last scan: docs/**, template/**, CLI source. */
 function scanInputs(): ScanInput[] {
   const files = [
     ...walk(path.join(REPO_ROOT, "docs")).filter((f) => f.endsWith(".md")),

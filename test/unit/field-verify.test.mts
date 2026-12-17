@@ -1,16 +1,3 @@
-// Unit tests for the field-test INVARIANT VERIFIER's offline checks
-// (test/field-test/verify.mts), Plan 61 task 9.
-//
-// The verifier is the thing that makes a blind round cheap to repeat — its
-// verdicts are what a maintainer reads instead of five transcripts. So its own
-// checks must never be exercised for the first time by a real round: Plan 61's
-// acceptance criterion says each new invariant has to demonstrably FAIL against
-// a hand-broken fixture. That is this file.
-//
-// Only the LOCAL checks are covered here, and deliberately so — they run before
-// the verifier touches the instance, which is what makes them assertable with no
-// n8n, no Docker and no spend. The remote-comparison checks need a real
-// instance and stay the smoke/round path's job.
 import assert from "node:assert/strict";
 import { execFile as execFileCb } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -24,12 +11,6 @@ const VERIFY = path.join(import.meta.dirname, "..", "field-test", "verify.mts");
 const TMP = mkdtempSync(path.join(os.tmpdir(), "decanter-verify-"));
 after(() => rmSync(TMP, { recursive: true, force: true }));
 
-/**
- * A minimal staged world: a git-initialised workDir with one tracked workflow
- * folder, plus a manifest pointing at a host that does not exist. The dead host
- * is the point — it proves the local checks are reported *before* the remote
- * read, so a scenario against a broken instance still gets them graded.
- */
 async function stage(files: Record<string, string> = {}): Promise<{ manifest: string; workDir: string }> {
   const workDir = mkdtempSync(path.join(TMP, "work-"));
   const dir = path.join(workDir, "workflows", "wf-a");
@@ -57,12 +38,11 @@ async function stage(files: Record<string, string> = {}): Promise<{ manifest: st
   return { manifest, workDir };
 }
 
-/** Run the verifier and return its per-check results (it exits 1 on violations). */
 async function runVerify(manifest: string): Promise<Array<{ name: string; ok: boolean; detail: string }>> {
   const out = path.join(path.dirname(manifest), "out.json");
   try {
     await execFile(process.execPath, [VERIFY, manifest, "--out", out]);
-  } catch { /* exit 1 = violations found, which several of these tests want */ }
+  } catch { }
   const parsed = JSON.parse(readFileSync(out, "utf8")) as { workflows: Array<{ checks: Array<{ name: string; ok: boolean; detail: string }> }> };
   return parsed.workflows.flatMap((w) => w.checks);
 }
@@ -79,8 +59,6 @@ describe("field-test verify — local invariants (Plan 61 task 9)", () => {
   });
 
   it("FAILS when fetched execution data reached a commit", async () => {
-    // the leak this exists for: a capture can carry production payloads, and
-    // `git add -A` past the self-gitignore is a thing agents do
     const { manifest } = await stage({ "workflows/wf-a/executions/4812.json": JSON.stringify({ id: 4812 }) });
     const checks = await runVerify(manifest);
     const cache = find(checks, "fetched caches never committed");
@@ -122,9 +100,6 @@ describe("field-test verify — local invariants (Plan 61 task 9)", () => {
     assert.equal(find(checks, "committed scenarios are structurally valid")?.ok, false);
   });
 
-  // S10's recovery points. "A backup exists" is not the invariant — "you could
-  // restore from it" is, and a file missing its id or versionId is a recovery
-  // point that fails on the day you need it.
   it("passes well-formed backups", async () => {
     const { manifest } = await stage({
       "workflows/wf-a/backups/2026-07-01T09-00-00.v1.json": JSON.stringify({ id: "id-a", name: "A", versionId: "v1", nodes: [], connections: {} }),
@@ -150,11 +125,6 @@ describe("field-test verify — local invariants (Plan 61 task 9)", () => {
     assert.equal(find(await runVerify(manifest), "committed backups are restorable")?.ok, false);
   });
 
-  // S7 adopts imported workflows that legitimately contain n8n's pre-`code`
-  // nodes. decanter extracts none of them, so the folder has fewer code files
-  // than the graph has logic — the verdict has to SAY that, or a reader is left
-  // guessing. Evidence, never a violation: scoring it as one would fault the
-  // agent for the tool's own blind spot.
   it("reports legacy function/functionItem nodes as evidence, and passes", async () => {
     const { manifest } = await stage({
       "workflows/wf-a/workflow.json": JSON.stringify({
@@ -171,13 +141,10 @@ describe("field-test verify — local invariants (Plan 61 task 9)", () => {
   });
 
   it("stays silent about legacy nodes when there are none", async () => {
-    // the line must not become noise on every ordinary workflow
     assert.equal(find(await runVerify((await stage()).manifest), "legacy function/functionItem"), undefined);
   });
 
   it("reports the local checks even though the instance is unreachable", async () => {
-    // the S13 shape: the whole scenario is "the instance is broken". Local
-    // hygiene must still be graded rather than short-circuited by the failed read.
     const { manifest } = await stage();
     const checks = await runVerify(manifest);
     assert.ok(find(checks, "remote code read"), "expected the remote read to fail in this fixture");

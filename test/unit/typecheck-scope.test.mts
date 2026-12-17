@@ -1,13 +1,3 @@
-// Plan 79 F1 regression tests: a SCOPED typecheck run (what preflight does)
-// must still report diagnostics in shared helper files — code outside every
-// workflow dir — because the unscoped run `push` does fails on them for every
-// workflow alike. Before the fix, preflight graded `types` green on code
-// `push` then rejected: the gate lied. Scoping keeps doing its actual job,
-// which is isolating one workflow from another workflow's *node* errors.
-//
-// Two layers, driven the way the product drives them: the script spawned with
-// scope args (preflight's subprocess), and lib's runTypecheckPerDir seam that
-// attributes one run back to each workflow dir.
 import assert from "node:assert/strict";
 import { execFile as execFileCb } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -20,9 +10,6 @@ import { runTypecheckPerDir } from "../../lib/validate.mts";
 
 const execFile = promisify(execFileCb);
 const SCRIPT = fileURLToPath(new URL("../../scripts/typecheck.mts", import.meta.url));
-// The SCAFFOLDED tsconfig, verbatim — the fixture typechecks under exactly
-// what `init` ships, so narrowing the template's project-wide include back to
-// shared/ + workflows/ (Plan 79 task 3) fails the helpers/-root assertions.
 const TEMPLATE_TSCONFIG = fileURLToPath(new URL("../../template/tsconfig.json.example", import.meta.url));
 
 const TMP = mkdtempSync(path.join(os.tmpdir(), "decanter-typecheck-scope-"));
@@ -38,12 +25,8 @@ before(() => {
     writeFileSync(path.join(wf, ".decanter.json"), JSON.stringify({ workflowId: path.basename(wf), nodes: {} }));
   }
   writeFileSync(path.join(PROJ, "tsconfig.json"), readFileSync(TEMPLATE_TSCONFIG, "utf8"));
-  // clean node file in A (top-level return — the wrapper must still apply)
   writeFileSync(path.join(WF_A, "code", "node.ts"), "const rows: number[] = [];\nreturn rows.map((n) => ({ json: { n } }));\n");
-  // node file in B with its own type error — must stay B's alone
   writeFileSync(path.join(WF_B, "code", "node.ts"), 'const n: number = "not a number";\nreturn [{ json: { n } }];\n');
-  // broken helpers OUTSIDE every workflow dir, under two different roots —
-  // the folder name must not matter (Plan 79: shared/ is a convention)
   mkdirSync(path.join(PROJ, "shared"), { recursive: true });
   mkdirSync(path.join(PROJ, "helpers"), { recursive: true });
   writeFileSync(path.join(PROJ, "shared", "broken.ts"), 'export const x: number = "wrong";\n');

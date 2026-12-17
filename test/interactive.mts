@@ -1,9 +1,3 @@
-// Drives the picker's terminal IO loop (lib/picker.mts runPicker) through
-// injected PassThrough streams — no real pty, no new dependency (Plan 22
-// task 2). The pure state machine already has full unit coverage
-// (test/unit/picker.test.mts); this file exercises the part that was
-// previously "TTY only, untested by CI": keypress wiring, raw-mode/cursor
-// lifecycle, the remote-promise repaint, resume, and EOF/interrupt exits.
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { ForceableError } from "../lib/errors.mts";
@@ -35,7 +29,6 @@ function makeIo() {
 type Io = ReturnType<typeof makeIo>;
 
 const tick = (): Promise<void> => new Promise((r) => setImmediate(r));
-/** Send a complete key sequence (arrows/enter/backspace/printable chars/ctrl-c) — these decode synchronously. */
 async function sendKey(io: Io, seq: string): Promise<void> {
   io.input.write(seq);
   await tick();
@@ -57,27 +50,23 @@ await step("filter narrows the list, arrows move, enter opens the verb menu, ent
   await tick();
   assert.match(io.text(), /type to filter/, "initial render shows the filter prompt");
   io.reset();
-  await sendKey(io, "mail"); // narrows to the single "Mail Digest" match
+  await sendKey(io, "mail");
   assert.match(io.text(), /Mail Digest/);
   assert.doesNotMatch(io.text(), /Billing Sync/, "filtered-out entries must not render");
-  await sendKey(io, "\r"); // enter on the sole match opens its verb menu
+  await sendKey(io, "\r");
   assert.match(io.text(), /Mail Digest/, "verb stage header names the workflow");
-  // Plan 59 reordered the menu — three downs from the top row:
-  // preflight -> preflight --simulate -> diff -> pull
   for (let i = 0; i < 3; i++) await sendKey(io, "\x1b[B");
-  await sendKey(io, "\r"); // enter runs the highlighted verb
+  await sendKey(io, "\r");
   assert.deepEqual(await result, { verb: "pull", id: "bbb222", name: "Mail Digest" });
 });
 
 await step("single-select mode (no-ref → picker): enter resolves straight to the fixed verb, no verb menu", async () => {
   const io = makeIo();
-  // selectVerb is how `dispatch` runs a no-ref ref verb: pick one workflow, run
-  // that verb on it — the verb menu is skipped entirely.
   const result = runPicker(ENTRIES, undefined, { selectVerb: "push", input: io.input, output: io.output });
   await tick();
-  await sendKey(io, "mail"); // narrow to "Mail Digest"
+  await sendKey(io, "mail");
   assert.match(io.text(), /Mail Digest/);
-  await sendKey(io, "\r"); // enter resolves immediately with the fixed verb
+  await sendKey(io, "\r");
   assert.deepEqual(await result, { verb: "push", id: "bbb222", name: "Mail Digest" });
 });
 
@@ -85,8 +74,8 @@ await step("enter on an unpulled workflow pulls directly, skipping the verb menu
   const io = makeIo();
   const result = runPicker(ENTRIES, undefined, { input: io.input, output: io.output });
   await tick();
-  await sendKey(io, "\x1b[B"); // down
-  await sendKey(io, "\x1b[B"); // down -> cursor on "Backup" (unpulled)
+  await sendKey(io, "\x1b[B");
+  await sendKey(io, "\x1b[B");
   await sendKey(io, "\r");
   assert.deepEqual(await result, { verb: "pull", id: "ccc333", name: "Backup" });
 });
@@ -95,12 +84,12 @@ await step("esc backs out of the verb menu to the list; esc again quits", async 
   const io = makeIo();
   const result = runPicker(ENTRIES, undefined, { input: io.input, output: io.output });
   await tick();
-  await sendKey(io, "\r"); // enter on the first entry -> verb stage
+  await sendKey(io, "\r");
   assert.match(io.text(), /Billing Sync/);
   io.reset();
-  await sendEscape(io); // esc -> back to the workflow list (not done)
+  await sendEscape(io);
   assert.match(io.text(), /type to filter/, "esc from the verb stage returns to the workflow list");
-  await sendEscape(io); // esc again -> quit
+  await sendEscape(io);
   assert.equal(await result, "quit");
 });
 
@@ -110,8 +99,6 @@ await step("ctrl-c interrupts from either stage", async () => {
   await tick();
   await sendKey(io, "\x03");
   assert.equal(await result, "interrupted");
-  // (the CLI maps "interrupted" -> exit code 130 in n8n-decanter.mts's
-  // pickerLoop — out of scope for this lib-level test)
 });
 
 await step("stdin EOF resolves quit instead of hanging forever", async () => {
@@ -131,7 +118,7 @@ await step("raw mode is entered once and restored on exit; cursor hidden then sh
   assert.deepEqual(rawModeCalls, [true], "raw mode entered on start");
   // biome-ignore lint/suspicious/noControlCharactersInRegex: asserting on the literal ANSI cursor-hide escape.
   assert.match(io.text(), /\x1b\[\?25l/, "cursor hidden on start");
-  await sendEscape(io); // quit
+  await sendEscape(io);
   assert.equal(await result, "quit");
   assert.deepEqual(rawModeCalls, [true, false], "raw mode restored on exit");
   // biome-ignore lint/suspicious/noControlCharactersInRegex: asserting on the literal ANSI cursor-show escape.
@@ -155,9 +142,9 @@ await step("raw mode is restored on every exit path (verb run, ctrl-c, EOF)", as
     async (io: Io) => {
       await sendKey(io, "\r");
       await sendKey(io, "\r");
-    }, // verb run
-    async (io: Io) => sendKey(io, "\x03"), // interrupt
-    async (io: Io) => void io.input.end(), // EOF
+    },
+    async (io: Io) => sendKey(io, "\x03"),
+    async (io: Io) => void io.input.end(),
   ]) {
     const io = makeIo();
     const rawModeCalls: boolean[] = [];
@@ -208,7 +195,7 @@ await step("resume re-opens a workflow's verb menu directly, enter runs the resu
   });
   await tick();
   assert.match(io.text(), /Mail Digest/, "resumed straight into the verb menu");
-  await sendKey(io, "\r"); // enter runs the already-selected "push"
+  await sendKey(io, "\r");
   assert.deepEqual(await result, { verb: "push", id: "bbb222", name: "Mail Digest" });
 });
 
@@ -223,10 +210,6 @@ await step("notice option renders as a dim one-liner", async () => {
 
 await step("no-ref `pull` on a fresh setup: remote workflows are merged in and pullable from the picker", async () => {
   const io = makeIo();
-  // Mirrors pickOneWorkflow("pull"): nothing pulled locally, so the remote list
-  // is merged in (mergeRemote) and shown with selectVerb "pull". A remote-only
-  // workflow is pickable and resolves to a pull of its id — no config entry or
-  // id-on-the-command-line needed.
   const local: PickerEntry[] = [];
   const entries = mergeRemote(local, [
     { id: "rem777", name: "Remote Only", available: true },
@@ -234,7 +217,7 @@ await step("no-ref `pull` on a fresh setup: remote workflows are merged in and p
   ]);
   const result = runPicker(entries, undefined, { selectVerb: "pull", input: io.input, output: io.output });
   await tick();
-  await sendKey(io, "remote"); // narrow to the available remote-only workflow
+  await sendKey(io, "remote");
   assert.match(io.text(), /Remote Only/);
   await sendKey(io, "\r");
   assert.deepEqual(await result, { verb: "pull", id: "rem777", name: "Remote Only" }, "picking a remote-only workflow pulls it");
@@ -247,24 +230,18 @@ await step("MCP-unavailable entry: red ⊘ row sorts last; Enter resolves to the
   const result = runPicker(withGated, undefined, { input: io.input, output: io.output });
   await tick();
   assert.match(io.text(), /⊘.*Gated Flow/, "shape-based glyph marks the unavailable row");
-  await sendKey(io, "gated"); // narrow to the gated entry
+  await sendKey(io, "gated");
   await sendKey(io, "\r");
-  // Enter never opens a verb menu for a gated workflow — it resolves to the
-  // sentinel, and the CLI (pickerLoop) prints the enable-MCP guidance
   assert.deepEqual(await result, { verb: ENABLE_MCP_VERB, id: "ddd444", name: "Gated Flow" });
 });
 
-// ---------- Plan 29: recency order + the force-retry confirm ----------
-
 await step("pick order follows syncedAt: the newest-synced workflow is under the cursor, remotes stay last", async () => {
   const io = makeIo();
-  // deliberately NOT alphabetical order, and not the array's own order either
   const local: PickerEntry[] = [
     { id: "aaa111", name: "Billing Sync", pulled: true, available: true, syncedAt: 1_000 },
     { id: "bbb222", name: "Mail Digest", pulled: true, available: true, syncedAt: 3_000 },
     { id: "ccc333", name: "Audit Trail", pulled: true, available: true, syncedAt: 2_000 },
   ];
-  // exactly what the CLI's picker builders do: sort the LOCALS, then merge
   const entries = mergeRemote(sortByRecency(local), [{ id: "ddd444", name: "Aaa Remote", available: true }]);
   const result = runPicker(entries, undefined, { input: io.input, output: io.output });
   await tick();
@@ -275,21 +252,19 @@ await step("pick order follows syncedAt: the newest-synced workflow is under the
     "newest-synced first, then the unpulled remote — never alphabetical",
   );
   assert.match(rows[0], /❯/, "the cursor starts on the most recently synced workflow");
-  await sendKey(io, "\r"); // Enter on row 0 opens ITS verb menu
+  await sendKey(io, "\r");
   assert.match(io.text(), /Mail Digest/, "Enter selects the newest-synced workflow");
-  await sendKey(io, "\x1b[B"); // preflight -> preflight --simulate
+  await sendKey(io, "\x1b[B");
   await sendKey(io, "\r");
   assert.deepEqual(await result, { verb: "preflight --simulate", id: "bbb222", name: "Mail Digest" });
 });
 
 await step("force-retry confirm: 'y' forces, bare Enter declines, EOF declines — and it never asks twice", async () => {
-  // Same injected-stream trick as runPicker, so the readline half is really
-  // exercised (prompt written, line read, interface closed) with no pty.
   const ask = async (typed: string | null): Promise<{ answered: boolean; prompt: string }> => {
     const io = makeIo();
     const pending = confirmForceRetry({ input: io.input, output: io.output });
     await tick();
-    if (typed === null) io.input.end(); // EOF: a closed stdin must decline, not hang
+    if (typed === null) io.input.end();
     else io.input.write(typed);
     return { answered: await pending, prompt: io.text() };
   };
@@ -309,7 +284,6 @@ await step("force-retry drives the verb: a drift failure re-runs with force; a c
   const lines: string[] = [];
   const log = { info: () => {}, ok: () => {}, warn: () => {}, error: (m: string) => lines.push(m) };
   const forces: boolean[] = [];
-  // the real ForceableError from the real push guard, answered over real streams
   const drifted = runVerbWithForceRetry(async (force) => {
     forces.push(force);
     if (!force) throw new ForceableError("remote code changed since last sync — pull first (or repeat with --force to overwrite the draft)");
@@ -321,7 +295,6 @@ await step("force-retry drives the verb: a drift failure re-runs with force; a c
   assert.match(io.text(), /overwrite the remote draft/);
   assert.equal(lines.length, 1, "the drift error is reported once, not once per attempt");
 
-  // a layout violation is a plain Error: --force cannot fix it, so no offer
   const io2 = makeIo();
   let asked = false;
   const complianceOk = await runVerbWithForceRetry(async () => {

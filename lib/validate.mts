@@ -14,24 +14,9 @@ const execFile = promisify(execFileCb);
 export interface ValidationResult {
   errors: string[];
   warnings: string[];
-  /**
-   * Which node file each error is attributable to, for the callers that push
-   * ONE file rather than the folder (`pushSingleNode`, i.e. every watch save).
-   *
-   * `errors` still carries every message; this is a lookup, not a partition, so
-   * existing callers are unaffected. Built where the errors are produced rather
-   * than by matching message text after the fact — a substring hunt would
-   * silently re-classify itself the next time a message is reworded.
-   *
-   * Folder-level errors (duplicate names, connection integrity, orphans, and a
-   * Code node whose snapshot carries inline code and therefore names no file at
-   * all) appear in `errors` and in no bucket: they belong to the folder, not to
-   * a save.
-   */
   errorsByFile?: Record<string, string[]>;
 }
 
-/** Compliance checks for one referenced node file. */
 export function validateNodeFile(dir: string, file: string, label: string = file): ValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -51,22 +36,12 @@ export function validateNodeFile(dir: string, file: string, label: string = file
     errors.push(`${label}: referenced file ${file} is missing`);
     return { errors, warnings };
   }
-  // A marker line in a SOURCE file is an error in either position and in
-  // either extension (Plan 84): push writes that line, nobody hand-writes it.
-  // In a .js file it would make the node look TS-managed on the next pull; in
-  // a .ts file it would be compiled into the artifact, below the real line 1.
   const marker = splitMarker(readFileSync(filePath, "utf8"));
   if (marker.marker) {
     const where = marker.where === "leading" ? "on line 1" : "on its last line";
     errors.push(`${label}: ${file} carries an @ts-n8n marker ${where} — that line is a push artifact decanter writes itself, never source; remove it`);
   }
   if (file.endsWith(".ts") || file.endsWith(".js")) {
-    // bundling rules (plans/14, widened to .js by plan 24), offline lexical
-    // subset: same checker the compiler runs, so check and push can't
-    // disagree. Blocking vs advisory is the checker's call (Plan 79 task 7):
-    // builtins and un-opted-in packages block, sync-dir escapes and absolute
-    // paths warn. A .js node with no top-level import is not managed — it is
-    // pushed verbatim, two-way, and never reaches this block at all.
     const { specifiers, body } = scanNodeImports(readFileSync(filePath, "utf8"));
     if (specifiers.length > 0) {
       const verdict = checkNodeImports(filePath, specifiers, findBundleContext(dir));
@@ -74,11 +49,6 @@ export function validateNodeFile(dir: string, file: string, label: string = file
       for (const p of verdict.advisory) warnings.push(`${label}: ${p}`);
     }
     if (/^import[ \t]/m.test(body)) {
-      // True for either extension once it has a top-level import: a
-      // bundled node fails at push (the compile only sees the leading
-      // block), a verbatim .js never reaches push's compiler at all and
-      // fails in n8n itself. The regex is lexical, so a mid-file import
-      // can't be bypassed — it stays a warning, not an error.
       warnings.push(`${label}: ${file} has an import below the first statement — only imports at the top of the file are bundled; move it to the top, or the node fails (at push for a bundled node, at runtime in n8n for a verbatim .js)`);
     }
   }
@@ -89,38 +59,19 @@ export function validateNodeFile(dir: string, file: string, label: string = file
   return { errors, warnings };
 }
 
-/** Dangling node references in one string of source/expression text. */
 function danglingRefs(text: string, nodeNames: Set<string>): NodeRef[] {
   return findNodeRefs(text).filter((r) => !nodeNames.has(r.name));
 }
 
-/** De-dupe by the name AND the form it was written in — both are worth reporting. */
 const uniqueRefs = (refs: NodeRef[]): NodeRef[] => [...new Map(refs.map((r) => [r.ref, r])).values()];
 
-/**
- * One dangling node reference, and which half of the repair it belongs to
- * (Plan 64): `code` is ours — edit the file and push; `parameter` is n8n's
- * structure — only an MCP write or the editor can fix it.
- */
 export interface DanglingRef {
   node: string;
   name: string;
-  /** As written — `$('X')`, `$node["X"]`, `$node.X`, `$items('X')`. */
   ref: string;
   where: "code" | "parameter";
 }
 
-/**
- * Scan a workflow's nodes for dangling `$('…')` references — **source-agnostic**
- * (Plan 64 task 3b). The local mirror and the instance's draft carry the same
- * workflow in two shapes: locally a Code node's `jsCode` is a `//@file:`
- * placeholder with the real source in a file, remotely it is inline on the node.
- * This takes whatever nodes it is handed, so `test`/`publish` can grade the
- * instance's draft with the exact rule `validateWorkflowDir` applies to the repo.
- *
- * Placeholders are skipped, not scanned: locally the source lives in the file,
- * which `validateWorkflowDir` reads separately.
- */
 export function danglingNodeRefs(nodes: WorkflowNode[]): DanglingRef[] {
   const nodeNames = new Set(nodes.map((n) => n.name));
   const out: DanglingRef[] = [];
@@ -137,14 +88,6 @@ export function danglingNodeRefs(nodes: WorkflowNode[]): DanglingRef[] {
   return out;
 }
 
-/**
- * Shared wording for dangling refs found on the INSTANCE's draft — used by
- * `test`'s static tier and by `publish`'s gate so both say the same thing.
- *
- * The order is load-bearing, not cosmetic: fixing the code half first and the
- * parameter half second loses the code edit, because the MCP write that fixes a
- * parameter schedules a background pull that overwrites unpushed `.js` files.
- */
 export function describeDanglingRefs(refs: DanglingRef[]): string[] {
   const params = refs.filter((r) => r.where === "parameter");
   const code = refs.filter((r) => r.where === "code");
@@ -167,7 +110,6 @@ export function describeDanglingRefs(refs: DanglingRef[]): string[] {
   return lines;
 }
 
-/** Every string inside a node's parameters, skipping the jsCode placeholder. */
 function parameterStrings(value: unknown, skipKey?: string): string[] {
   if (typeof value === "string") return [value];
   if (Array.isArray(value)) return value.flatMap((v) => parameterStrings(v));
@@ -177,18 +119,10 @@ function parameterStrings(value: unknown, skipKey?: string): string[] {
   return [];
 }
 
-/**
- * Validate a pulled workflow folder against the decanter layout:
- * every Code node behind a //@file: placeholder, referenced files present and
- * well-formed, no marker inside .js files, unique node names/ids, connection
- * integrity, no orphan code files, no dangling literal $('…') references;
- * warn on *.remote.js / workflow.remote.json leftovers.
- */
 export function validateWorkflowDir(dir: string): ValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
   const errorsByFile: Record<string, string[]> = {};
-  /** Blame an error on the node file it came from — see `ValidationResult.errorsByFile`. */
   const blame = (file: string, ...messages: string[]): void => {
     if (messages.length === 0) return;
     if (errorsByFile[file] === undefined) errorsByFile[file] = [];
@@ -197,7 +131,7 @@ export function validateWorkflowDir(dir: string): ValidationResult {
   try {
     if (!readState(dir)) errors.push("missing .decanter.json — pull first");
   } catch (err) {
-    errors.push((err as Error).message); // "corrupt .decanter.json (…)"
+    errors.push((err as Error).message);
   }
   const wfFile = path.join(dir, "workflow.json");
   if (!existsSync(wfFile)) {
@@ -215,8 +149,6 @@ export function validateWorkflowDir(dir: string): ValidationResult {
   const nodes = wf.nodes ?? [];
   const nodeNames = new Set(nodes.map((n) => n.name));
 
-  // Uniqueness: duplicate names corrupt connections and $('…') resolution,
-  // duplicate ids corrupt the id→file map.
   for (const key of ["name", "id"] as const) {
     const seen = new Set<string>();
     for (const node of nodes) {
@@ -226,7 +158,6 @@ export function validateWorkflowDir(dir: string): ValidationResult {
     }
   }
 
-  // Connection integrity: every source key and every target must be a real node.
   const connectionErrors = new Set<string>();
   for (const source of Object.keys(wf.connections ?? {})) {
     if (!nodeNames.has(source)) connectionErrors.add(`connections: source "${source}" is not a node in this workflow`);
@@ -269,19 +200,6 @@ export function validateWorkflowDir(dir: string): ValidationResult {
     }
   }
 
-  // Local work that hasn't been registered with the instance yet.
-  //
-  // `.decanter.json`'s id→file map is rewritten by push/pull
-  // (reconcileFileMapFromSnapshot); the snapshot's //@file: placeholders are the
-  // authoritative map. So a placeholder that has moved off what the state
-  // records — the shape of a `.js`→`.ts` conversion — means "converted, not yet
-  // pushed", and a state entry naming a file that no longer exists means the
-  // same thing from the other side.
-  //
-  // This MUST stay a warning. `push` runs this guard (assertCompliant, which
-  // throws on errors) BEFORE it reconciles the map, so making this an error
-  // would refuse the exact command that heals it. A field-test agent hit this
-  // state, read the green offline line as "done", and never pushed (Plan 35).
   try {
     const state = readState(dir);
     if (state) {
@@ -298,7 +216,6 @@ export function validateWorkflowDir(dir: string): ValidationResult {
       }
     }
   } catch {
-    // corrupt state already reported above
   }
 
   // Dangling $('…') inside expression parameters of any node. The n8n EDITOR
@@ -318,9 +235,6 @@ export function validateWorkflowDir(dir: string): ValidationResult {
     }
   }
 
-  // Orphans and strays. Only the folder root and code/ are scanned: other
-  // subdirs are reserved for artifacts (executions/, scenarios/, backups/ —
-  // see plans 3, 7/37 and 51) and must not trip the guard.
   const codeDir = path.join(dir, CODE_DIR);
   const entries = readdirSync(dir, { withFileTypes: true })
     .filter((e) => e.isFile())
@@ -341,8 +255,6 @@ export function validateWorkflowDir(dir: string): ValidationResult {
     warnings.push("unresolved structural conflict workflow.remote.json — reconcile into workflow.json, then delete it");
   }
 
-  // Snapshot-invariant honesty (Plan 33): the "no Code-node source inline in
-  // git" rule has two known loopholes — say so instead of silently passing.
   for (const node of nodes) {
     const params = node.parameters as Record<string, unknown> | undefined;
     if (typeof params?.pythonCode === "string" && params.pythonCode.trim() !== "") {
@@ -362,13 +274,10 @@ export function validateWorkflowDir(dir: string): ValidationResult {
           warnings.push(`${SCENARIOS_DIR}/${entry}: embeds inline Code-node source under workflowData — committed scenarios must not duplicate node code; delete the scenario's "workflowData" block (freshly created ones omit it)`);
         }
       } catch {
-        // corrupt scenario JSON — `scenario check` owns that error
       }
     }
   }
 
-  // Retired per-node fixtures (Plan 37): a leftover fixtures/ dir is a hard error
-  // naming the replacement — no deprecation read-path.
   const fixturesDir = path.join(dir, LEGACY_FIXTURES_DIR);
   if (existsSync(fixturesDir) && readdirSync(fixturesDir).some((e) => e.endsWith(".json"))) {
     errors.push(`${LEGACY_FIXTURES_DIR}/ dir is retired — per-node fixtures and the old \`--pin\` flag were removed (Plan 37); recreate the data as a scenario (\`scenario create --execution <id>\`), then delete ${LEGACY_FIXTURES_DIR}/`);
@@ -376,14 +285,11 @@ export function validateWorkflowDir(dir: string): ValidationResult {
   return { errors, warnings, errorsByFile };
 }
 
-/** Outcome of a typecheck run as a fact (no logging, no throw). */
 export interface TypecheckResult {
   status: "ok" | "skipped" | "failed";
-  /** `tsc` diagnostics on failure, or the reason on a skip. */
   output?: string;
 }
 
-/** Nearest tsconfig.json at or above `startDir` — the typecheck's project root. */
 function findTsconfigDir(startDir: string): string | null {
   let dir = path.resolve(startDir);
   for (;;) {
@@ -394,20 +300,6 @@ function findTsconfigDir(startDir: string): string | null {
   }
 }
 
-/**
- * ONE typecheck for a whole multi-workflow run, attributed back to each dir
- * (Plan 59). `scripts/typecheck.mts` compiles the entire project every time and
- * only *filters* which diagnostics it reports, so preflight's old per-workflow
- * call recompiled the project once per workflow — measured at 3× the cost of
- * the retired `check` verb on a 3-workflow dir, and linear from there. Running
- * it once and splitting the output by path prefix restores parity.
- *
- * A diagnostic with no file (a broken tsconfig, a global error) belongs to
- * every workflow — it blocks all of them — so it is attributed to each. So
- * does a diagnostic in a file NO workflow owns (a shared helper): it fails
- * the unscoped typecheck `push` runs, for every workflow alike, so dropping
- * it here would grade `ready` on code `push` rejects (Plan 79 F1).
- */
 export async function runTypecheckPerDir(startDir: string, dirs: string[]): Promise<Map<string, TypecheckResult>> {
   const result = await runTypecheckResult(startDir, dirs);
   const out = new Map<string, TypecheckResult>();
@@ -417,8 +309,6 @@ export async function runTypecheckPerDir(startDir: string, dirs: string[]): Prom
   }
   const tsconfigDir = findTsconfigDir(startDir)!;
   const lines = (result.output ?? "").split("\n");
-  // `<rel/path>(line,col): error TS…` — everything else (file-less diagnostics,
-  // the "N error(s)" tally) has no path to attribute and goes to everyone.
   const owner = (line: string): string | undefined => {
     const m = line.match(/^(.+?)\(\d+,\d+\): /);
     if (!m) return undefined;
@@ -439,23 +329,6 @@ export async function runTypecheckPerDir(startDir: string, dirs: string[]): Prom
   return out;
 }
 
-/**
- * Run scripts/typecheck.mts against the nearest tsconfig.json at or above
- * startDir and RETURN the outcome instead of logging/throwing. Missing tsconfig
- * (e.g. an init'ed sync dir without one) is a `skipped` result. `scopeDirs`
- * limits which files' diagnostics are reported (the whole project still
- * compiles). This is the quiet fact seam `preflight` consumes; `runTypecheck`
- * below wraps it to keep `push`'s console behavior byte-identical.
- */
-/**
- * Marker `scripts/typecheck.mts` prints when it cannot resolve `typescript` at
- * all, and the only thing that turns that into a named skip below.
- *
- * It lives HERE, not in the script, because the direction matters: the script
- * imports `lib/`, and `lib/` importing the script would execute its top-level
- * `resolveTypescript()` — which may `process.exit`. One definition, imported by
- * the producer, so the string cannot drift out from under the matcher.
- */
 export const NO_TYPESCRIPT = "decanter: typescript is not installed";
 
 /**
@@ -483,7 +356,6 @@ export async function runTypecheckResult(startDir: string, scopeDirs?: string[])
   // .mjs (Node won't type-strip under node_modules), so mirror our own extension
   const ext = import.meta.url.endsWith(".mjs") ? ".mjs" : ".mts";
   const script = fileURLToPath(new URL(`../scripts/typecheck${ext}`, import.meta.url));
-  // absolute paths: the script resolves its arguments against tsconfigDir's cwd
   const scopeArgs = (scopeDirs ?? []).map((d) => path.resolve(d));
   try {
     await execFile(process.execPath, [script, ...scopeArgs], { cwd: tsconfigDir, encoding: "utf8" });
@@ -491,16 +363,6 @@ export async function runTypecheckResult(startDir: string, scopeDirs?: string[])
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string };
     const output = ((e.stdout ?? "") + (e.stderr ?? "")).trim();
-    // No `typescript` anywhere is a check that CANNOT RUN, not a check that
-    // failed — the same class as a missing tsconfig, and it must read that way.
-    // A globally installed decanter ships none (devDependency), and `init`
-    // leaves an existing package.json alone, so scaffolding into a project you
-    // already had lands here.
-    // The `@^5` is load-bearing, not decoration: a bare `npm i -D typescript`
-    // installs **7.x** today, whose compiler is the native rewrite and no longer
-    // exposes the programmatic CompilerHost API this typecheck drives — so the
-    // advice would hand you a worse break than the one it fixes. A blind round
-    // walked straight into it and had to pin 5.9.3 by hand.
     if (output.includes(NO_TYPESCRIPT)) {
       return { status: "skipped", output: `typescript is not installed — node-file typechecking needs it: ${TS_INSTALL_HINT} (7.x drops the compiler API this uses)` };
     }
@@ -508,16 +370,9 @@ export async function runTypecheckResult(startDir: string, scopeDirs?: string[])
   }
 }
 
-/**
- * Thin logging/throwing wrapper over `runTypecheckResult`: missing tsconfig is
- * an info-level skip, a pass logs `typecheck OK`, and type errors throw. Used by
- * `push`; behavior is unchanged from before the seam extraction.
- */
 export async function runTypecheck(startDir: string, log: Log, scopeDirs?: string[]): Promise<void> {
   const result = await runTypecheckResult(startDir, scopeDirs);
   if (result.status === "skipped") {
-    // the reason travels with the result now — "no tsconfig" is no longer the
-    // only way a typecheck can be un-runnable (missing `typescript` is another)
     log.info(`${result.output ?? "typecheck not runnable"} — skipping typecheck`);
     return;
   }

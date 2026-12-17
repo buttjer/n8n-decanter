@@ -1,6 +1,3 @@
-// Unit tests for init's package-root resolution — the regression guard for
-// the 2026-07-18 release blocker: from the published build (dist/lib/), a
-// plain `../template` URL resolved to the nonexistent dist/template.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -65,18 +62,9 @@ describe("init (non-interactive flags)", () => {
 
   it("throws instead of prompting when a setup flag is passed but the host is missing (Plan 35 finding)", async () => {
     const dir = path.join(TMP, "flag-no-host");
-    // A setup flag makes init non-interactive: with no host (and no .env), a
-    // flag-less init would prompt "n8n host:" and hang on non-TTY stdin; flag
-    // mode must error with the fix-it hint and read no stdin at all.
     await assert.rejects(init(dir, { token: "tok" }, nullLog), /host is required — pass --host <url>/);
   });
 
-  // Agents read MCP servers, permission config and hooks at STARTUP, and `init`
-  // is normally run from inside the session it configures — so the guarded
-  // `n8n-instance` server and the deny rules it writes (`.decanter.json`,
-  // `.env`, `push --force`) are inert until a restart. Saying so once is the
-  // whole fix; saying it on every re-init is how a hint becomes noise nobody
-  // reads.
   it("says the agent wiring needs a restart — once, when it first writes it", async () => {
     const dir = path.join(TMP, "settings-hint");
     const lines: string[] = [];
@@ -98,10 +86,6 @@ describe("init (non-interactive flags)", () => {
   });
 });
 
-// Plan 92: `--auth upstream` says a proxy in front of n8n attaches the
-// credentials. The refusals below all fire BEFORE any network call or browser,
-// because the alternative — writing the value and ignoring it — is how a
-// placeholder ends up in a credential file with nothing sending it.
 describe("init --auth upstream (Plan 92)", () => {
   const nullLog: Log = { info: () => {}, ok: () => {}, warn: () => {}, error: () => {} };
 
@@ -142,7 +126,6 @@ describe("init --auth upstream (Plan 92)", () => {
     assert.ok(!existsSync(path.join(dir, ".decanter-auth.json")), "no OAuth credentials minted");
   });
 
-  // Kept, not deleted — but an ignored secret has to read as ignored.
   it("warns that pre-existing credentials are now unused, and leaves them in place", async () => {
     const dir = path.join(TMP, "auth-upstream-carry");
     await init(dir, { host: "http://127.0.0.1:9", token: "leftover" }, nullLog);
@@ -160,11 +143,6 @@ describe("init --auth upstream (Plan 92)", () => {
   });
 });
 
-// Plan 87: the old advice for a spent refresh token was a bare `init`, which
-// reuses .decanter-auth.json whenever the host matches and never re-mints — so
-// following it re-probed with the same dead credentials and ended in
-// "credentials written anyway". `--reauth` is the way out; init's own verify
-// step now offers it instead of shrugging.
 describe("init --reauth (Plan 87)", () => {
   const nullLog: Log = { info: () => {}, ok: () => {}, warn: () => {}, error: () => {} };
   const capture = (lines: string[]): Log => ({
@@ -174,7 +152,6 @@ describe("init --reauth (Plan 87)", () => {
     error: (m) => void lines.push(m),
   });
 
-  /** Discovery + a token endpoint that refuses every grant, like a spent token. */
   async function deadTokenServer(): Promise<{ host: string; close: () => Promise<void> }> {
     const server = http.createServer((req, res) => {
       if (req.url === "/.well-known/oauth-authorization-server") {
@@ -216,8 +193,6 @@ describe("init --reauth (Plan 87)", () => {
     mkdirSync(dir, { recursive: true });
     const lines: string[] = [];
     try {
-      // credentials that look fine and are not: exactly the state a user is in
-      // when a rotation is lost and the next run reports a dead session.
       writeFileSync(path.join(dir, ".decanter-auth.json"), JSON.stringify({ host: srv.host, clientId: "c1", refreshToken: "spent" }));
       await init(dir, { host: srv.host }, capture(lines));
       const out = lines.join("\n");
@@ -229,12 +204,6 @@ describe("init --reauth (Plan 87)", () => {
     }
   });
 
-  /**
-   * The other half of the loop: an instance that refuses every refresh grant
-   * (the token is spent) but completes a fresh consent, then accepts the
-   * access token it just issued. Enough to prove `--reauth` ends in working
-   * credentials rather than merely printing something nicer.
-   */
   async function reconsentServer(): Promise<{ host: string; close: () => Promise<void> }> {
     const json = (res: http.ServerResponse, code: number, body: unknown): void =>
       void res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(body));
@@ -255,7 +224,6 @@ describe("init --reauth (Plan 87)", () => {
       if (req.url === "/mcp-oauth/token") {
         return readBody(req, (b) => {
           const p = new URLSearchParams(b);
-          // the OLD credential stays dead — only a real consent gets tokens
           if (p.get("grant_type") !== "authorization_code") return json(res, 400, { error: "invalid_grant" });
           json(res, 200, { access_token: "acc-new", token_type: "Bearer", expires_in: 3600, refresh_token: "ref-new" });
         });
@@ -278,17 +246,11 @@ describe("init --reauth (Plan 87)", () => {
     return { host, close: () => new Promise((r) => server.close(() => r())) };
   }
 
-  // Timeout, not just assertions: a consent this test fails to drive lands on
-  // the verify step's `[Y/n]` prompt, which reads a stdin node:test never
-  // feeds — so the failure mode without it is a hang, not a red test.
   it("closes the loop: --reauth replaces a spent token with credentials that work", { timeout: 20_000 }, async () => {
     const srv = await reconsentServer();
     const dir = path.join(TMP, "reauth-happy");
     mkdirSync(dir, { recursive: true });
     const lines: string[] = [];
-    // The consent step branches on a TTY, and the flow always PRINTS the
-    // authorize URL (for headless users), so the test can play the browser
-    // off the log without an injection point of its own.
     const realIsTTY = process.stdin.isTTY;
     const noBrowser = process.env.DECANTER_NO_BROWSER;
     try {
@@ -298,30 +260,25 @@ describe("init --reauth (Plan 87)", () => {
       const log: Log = {
         info: (m) => {
           lines.push(m);
-          // The line reads `… open this URL yourself: <url>)` — the closing
-          // paren is prose, and leaving it on corrupts `state` into a CSRF
-          // mismatch (which then hangs on the re-consent prompt, not fails).
           const url = /open this URL yourself: (\S+)/.exec(m)?.[1]?.replace(/\)$/, "");
           if (url !== undefined) {
             const u = new URL(url);
             const redirect = new URL(u.searchParams.get("redirect_uri")!);
             redirect.searchParams.set("code", "auth-code-1");
             redirect.searchParams.set("state", u.searchParams.get("state")!);
-            void fetch(redirect); // the browser approving consent
+            void fetch(redirect);
           }
         },
         ok: (m) => void lines.push(m),
         warn: (m) => void lines.push(m),
         error: (m) => void lines.push(m),
       };
-      // `--host` keeps the run prompt-free; --reauth is what forces consent.
       await init(dir, { reauth: true, host: srv.host }, log);
       const out = lines.join("\n");
       assert.ok(!/using existing MCP OAuth credentials/.test(out), `--reauth must SKIP the reuse branch: ${out}`);
       const persisted = JSON.parse(readFileSync(path.join(dir, ".decanter-auth.json"), "utf8")) as { refreshToken: string; clientId: string };
       assert.equal(persisted.refreshToken, "ref-new", "the spent token is gone from disk");
       assert.equal(persisted.clientId, "client-1", "and so is the client it was minted for");
-      // The whole point: the run ENDS verified, not in "written anyway".
       assert.match(out, /MCP connection verified/, out);
       assert.ok(!/credentials written anyway/.test(out), out);
     } finally {
@@ -336,8 +293,6 @@ describe("init --reauth (Plan 87)", () => {
     const dir = path.join(TMP, "reauth-verify-offline");
     mkdirSync(dir, { recursive: true });
     const lines: string[] = [];
-    // Port 9 (discard) refuses instantly — a transport failure says NOTHING
-    // about the credential, so re-consenting would burn a working token.
     const host = "http://127.0.0.1:9";
     writeFileSync(path.join(dir, ".decanter-auth.json"), JSON.stringify({ host, clientId: "c1", refreshToken: "probably-fine" }));
     await init(dir, { host }, capture(lines));
@@ -347,10 +302,6 @@ describe("init --reauth (Plan 87)", () => {
   });
 });
 
-// Plan 81: a sync dir nested inside a bigger project. `.mcp.json` is merged
-// from every ancestor of the dir the agent STARTS in and `.claude/settings.json`
-// is read from that dir alone — so an agent started at the surrounding project
-// root loads neither of the files init just wrote next to the workflows.
 describe("projectRootAbove", () => {
   it("finds the ancestor holding .git", () => {
     const root = path.join(TMP, "pra-git");
@@ -402,20 +353,15 @@ describe("nestedWiringNote", () => {
   it("carries BOTH halves of the root wiring, and every glob prefixed", () => {
     mkdirSync(sync, { recursive: true });
     const note = nestedWiringNote(sync, root);
-    // Half 1: the env pin — without it the guard's upward search starts at the
-    // root and finds no decanter.config.json.
     assert.match(note, /"N8N_DECANTER_DIR": "svc\/flows"/);
-    // Hooks are declared at the root, so their script paths must reach down.
     assert.match(note, /node svc\/flows\/\.claude\/hooks\/verify\.mjs/);
     assert.match(note, /node svc\/flows\/\.claude\/hooks\/rename-refs\.mjs/);
     assert.match(note, /node svc\/flows\/\.claude\/hooks\/mcp-route-check\.mjs/);
-    // The sharp end: a verbatim hoist would guard the ROOT's .env instead.
     assert.match(note, /"Read\(svc\/flows\/\.env\)"/);
     assert.match(note, /"Edit\(svc\/flows\/\.env\)"/);
     assert.ok(!/"Read\(\.env\)"/.test(note) && !/"Edit\(\.env\)"/.test(note), `unprefixed .env rules must never be printed: ${note}`);
-    // Option A is the recommendation, so it comes first.
     assert.ok(note.indexOf("A. Recommended") < note.indexOf("B. Or wire up"), "Option A must lead");
-    assert.match(note, /does not load then/); // Option A's one stated cost
+    assert.match(note, /does not load then/);
   });
 
   it("prints only paste-able JSON — all three snippets parse", () => {
@@ -443,8 +389,6 @@ describe("nestedWiringNote", () => {
     mkdirSync(path.join(local, "node_modules", ".bin"), { recursive: true });
     writeFileSync(path.join(local, "node_modules", ".bin", "n8n-decanter"), "#!/bin/sh\n");
     const localNote = nestedWiringNote(local, path.dirname(local));
-    // Repo-relative, never absolute: a committed root config is read on every
-    // teammate's machine.
     assert.match(localNote, /"command": "flows\/node_modules\/\.bin\/n8n-decanter"/);
     assert.ok(!localNote.includes(`"command": "${local}`), "an absolute bin path would break for every other clone");
   });
@@ -467,12 +411,6 @@ describe("init (nested sync dir)", () => {
     assert.match(out, /"Read\(flows\/\.env\)", "Edit\(flows\/\.env\)"/);
   });
 
-  // Plan 83: the bare "restart your agent" line is TRUE only where a restart
-  // can help. Here the wiring sits below wherever the agent was started, and
-  // startup discovery only walks UP — so a restart re-misses this file every
-  // time. A blind field-test agent read the unconditional line, concluded
-  // "restart", and had no next idea; the nested run must name the real fix
-  // instead of advice that cannot work.
   it("does not tell a nested dir to just restart — it names where the wiring loads from (Plan 83)", async () => {
     const root = path.join(TMP, "nested-no-restart");
     const dir = path.join(root, "flows");
@@ -488,13 +426,11 @@ describe("init (nested sync dir)", () => {
   it("stays completely silent for a standalone sync dir", async () => {
     const dir = path.join(TMP, "standalone-init", "flows");
     mkdirSync(dir, { recursive: true });
-    // Precondition, asserted so a polluted /tmp fails loudly instead of
-    // silently making this test vacuous.
     assert.equal(projectRootAbove(dir), null, "the temp tree must not look like a project root");
     const lines: string[] = [];
     await init(dir, opts, capture(lines));
     const out = lines.join("\n");
-    assert.match(out, /restart your agent/); // the pre-existing hint still fires
+    assert.match(out, /restart your agent/);
     assert.ok(!/nested inside|N8N_DECANTER_DIR/.test(out), `no nested noise on the normal path: ${out}`);
   });
 });

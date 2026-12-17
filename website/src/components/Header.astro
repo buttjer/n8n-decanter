@@ -2,16 +2,11 @@
 import { href } from "../lib/url";
 import ThemeToggle from "./ThemeToggle.astro";
 
-// The CLI's block-minifont wordmark (lib/init.mts), rendered as crisp SVG
-// pixels instead of text so it tiles perfectly in any font. Each glyph is a
-// 2×2 quadrant cell; we expand it to unit rects. Chars 0–5 ("n8n") are the
-// brand-orange group, the rest ("decanter") uses the current text color.
 const LOGO_ROWS = [
   "  ▄▖     ▌        ▗",
   "▛▌▙▌▛▌  ▛▌█▌▛▘▀▌▛▌▜▘█▌▛▘",
   "▌▌▙▌▌▌  ▙▌▙▖▙▖█▌▌▌▐▖▙▖▌",
 ];
-// Filled quadrants per glyph, order [TL, TR, BL, BR].
 const QUAD: Record<string, [number, number, number, number]> = {
   " ": [0, 0, 0, 0],
   "▘": [1, 0, 0, 0], "▝": [0, 1, 0, 0], "▖": [0, 0, 1, 0], "▗": [0, 0, 0, 1],
@@ -20,8 +15,8 @@ const QUAD: Record<string, [number, number, number, number]> = {
   "▙": [1, 0, 1, 1], "▟": [0, 1, 1, 1], "▛": [1, 1, 1, 0], "▜": [1, 1, 0, 1],
   "▚": [1, 0, 0, 1], "▞": [0, 1, 1, 0],
 };
-const OFFSETS = [[0, 0], [1, 0], [0, 1], [1, 1]]; // TL, TR, BL, BR
-const N8N_COLS = 6; // glyph columns 0–5 are "n8n"
+const OFFSETS = [[0, 0], [1, 0], [0, 1], [1, 1]];
+const N8N_COLS = 6;
 const accentRects: string[] = [];
 const fgRects: string[] = [];
 let width = 0;

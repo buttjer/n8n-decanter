@@ -1,8 +1,4 @@
 ---
-// Looping simulation of a coding agent working a decanted workflow: it gets a
-// prompt, edits a node, verifies with `node run` + the scored `preflight` gate,
-// and pushes. Generic "agent" framing — not tied to a specific product. Reveals
-// line-by-line, then resets. Honors prefers-reduced-motion.
 ---
 
 <div class="mx-auto w-full max-w-3xl overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950 shadow-lg">
@@ -34,7 +30,6 @@
 <script>
   const body = document.getElementById("agent-demo-body");
   if (body) {
-    // Each entry: [html, ms to linger before revealing the next].
     const steps: [string, number][] = [
       ['<div><span class="who you">▌ You</span></div><div>Add 19% VAT to the order totals, then verify it before shipping.</div>', 1400],
       ['<div class="blk"><span class="who bot">▌ Agent</span></div><div class="dim">Editing the Code node, then running preflight before I ship.</div>', 1200],
@@ -47,7 +42,6 @@
 
     const render = (n: number) => {
       body.innerHTML = steps.slice(0, n).map((s) => s[0]).join("");
-      // Keep the newest line in view — the panel scrolls, it doesn't resize.
       body.scrollTop = body.scrollHeight;
     };
 

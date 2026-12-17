@@ -1,23 +1,3 @@
-// Dev-only integration smoke against a real n8n in Docker (plans/15).
-// Opt-in: `npm run test:smoke` — never part of `npm test`. Needs a running
-// Docker daemon; fails fast with a clear message otherwise.
-//
-// Black-box by design: drives the CLI as a subprocess and talks to n8n with
-// plain fetch — no lib/ imports, so nothing here can accidentally share a
-// bug with the code under test. One deliberate exception: the watch step
-// drives lib/watch.mts in-process (same as the e2e watch step) — watch is
-// interactive and long-running, unscriptable as a subprocess without a pty,
-// and in-process log capture is what the asserts need.
-//
-// Plan 32: the workflow code path rides n8n's built-in MCP server — the
-// bootstrap enables MCP + mints the rotatable MCP token via the owner cookie
-// (undocumented /rest routes, fine for a throwaway container; see AGENTS.md
-// "Driving a real n8n in Docker"), and the seed step exercises the
-// per-workflow availableInMCP gate before toggling it on.
-//
-// Env knobs: SMOKE_N8N_TAG overrides the pinned image tag (version-bump
-// testing); SMOKE_KEEP=1 keeps the container alive after the run.
-//
 // Version matrix (Plan 22): the CI `smoke` job (cron + manual dispatch only)
 // runs this suite against a small, named set of 2.x tags via SMOKE_N8N_TAG —
 // oldest-supported, a middle release, and latest — so the "n8n 2.x" contract
@@ -44,7 +24,6 @@ const execFile = promisify(execFileCb);
 const PROJECT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLI = path.join(PROJECT, "n8n-decanter.mts");
 
-// Pinned tag = the version this suite last passed against (n8n 2.x line).
 const IMAGE = process.env.SMOKE_N8N_TAG ?? "n8nio/n8n:2.30.7";
 const CONTAINER = `decanter-smoke-${process.pid}`;
 const OWNER = { email: "smoke@decanter.test", firstName: "Smoke", lastName: "Test", password: "Sm0ke-Test-Pass!" };
@@ -52,7 +31,6 @@ const OWNER = { email: "smoke@decanter.test", firstName: "Smoke", lastName: "Tes
 const docker = (...args: string[]) => execFile("docker", args, { encoding: "utf8" });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-// ---------- preflight ----------
 try {
   await docker("version", "--format", "{{.Server.Version}}");
 } catch {
@@ -60,7 +38,6 @@ try {
   process.exit(2);
 }
 
-// ---------- container ----------
 console.log(`booting ${IMAGE} …`);
 await docker(
   "run", "-d", "--name", CONTAINER, "-p", "127.0.0.1::5678",
@@ -85,8 +62,8 @@ process.on("SIGINT", () => void teardown().then(() => process.exit(130)));
 
 let HOST = "";
 let KEY = "";
-let MCP = ""; // rotatable MCP bearer token (the sync backend's credential)
-let COOKIE = ""; // owner session cookie — kept so a step can mint a scoped-down key
+let MCP = "";
+let COOKIE = "";
 const TMP = mkdtempSync(path.join(os.tmpdir(), "decanter-smoke-"));
 const ROOT = path.join(TMP, "workflows");
 
@@ -97,8 +74,6 @@ const { step, passedCount, hasFailed } = createStepRunner({
   },
 });
 
-// ---------- helpers ----------
-/** Public-API request against the container (the "second client" in drift tests). */
 async function api(method: string, pathname: string, body?: unknown, key: string = KEY): Promise<any> {
   const res = await fetch(HOST + pathname, {
     method,
@@ -142,7 +117,7 @@ const webhook = async (payload: unknown, path = "smoke-hook"): Promise<any> => {
     const page = await api("GET", "/api/v1/executions?includeData=true&limit=1");
     const e = page.data?.[0];
     execInfo = JSON.stringify({ status: e?.status, error: e?.data?.resultData?.error?.message ?? e?.data?.resultData?.error }).slice(0, 600);
-  } catch { /* diagnostics only */ }
+  } catch { }
   throw new Error(`webhook gave no usable response; last: ${last}; lastExec: ${execInfo}`);
 };
 /**
@@ -208,7 +183,6 @@ const deleteWorkflow = async (wf: string): Promise<void> => {
   if (!res.ok) throw new Error(`DELETE /api/v1/workflows/${wf} -> ${res.status}: ${text.slice(0, 300)}`);
 };
 
-/** The seeded workflow: Webhook -> Compute (Code) -> Respond. */
 const seedWorkflow = () => ({
   name: "Smoke WF",
   nodes: [
@@ -227,10 +201,9 @@ const seedWorkflow = () => ({
 });
 
 let wfId = "";
-let wfDir = ""; // resolved after the first pull
-let renamedExecId = ""; // the rename step's run, read back by id (Plan 95)
+let wfDir = "";
+let renamedExecId = "";
 
-// ---------- run ----------
 try {
   await step("boot: n8n healthy AND ready in docker", async () => {
     const { stdout } = await docker("port", CONTAINER, "5678");
@@ -287,8 +260,6 @@ try {
       method: "POST",
       headers: { "content-type": "application/json", cookie },
       body: JSON.stringify({
-        // dataTable:* write scopes are for the data-tables step to *seed* a
-        // table + rows; the CLI itself only ever reads (list/read/columns/rows).
         label: "decanter-smoke",
         scopes: ["workflow:create", "workflow:read", "workflow:update", "workflow:delete", "workflow:list", "workflow:activate", "workflow:deactivate", "execution:read", "execution:list", "tag:create", "tag:read", "workflowTags:update", "workflowTags:list", "dataTable:create", "dataTable:list", "dataTable:read", "dataTableColumn:create", "dataTableColumn:read", "dataTableRow:create", "dataTableRow:read"],
         expiresAt: null,
@@ -317,7 +288,6 @@ try {
     assert.ok(MCP, `no MCP apiKey in rotate response ${versionNote}`);
   });
 
-  /** Per-workflow MCP opt-in — API-born workflows start gated (Plan 32). */
   const enableMcpAccess = async (...ids: string[]): Promise<void> => {
     const res = await fetch(`${HOST}/rest/mcp/workflows/toggle-access`, {
       method: "PATCH",
@@ -359,14 +329,10 @@ try {
     let r = await cli("push");
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /code already in sync — nothing to push/, "fresh pull must be a no-op push: " + r.out);
-    // Plan 59: `diff` replaced `status` here. It always exits 0, so the
-    // in-sync claim rides on the output line, not the exit code — an in-sync
-    // node prints nothing at all, only the "no differences" summary.
     r = await cli("diff");
     assert.equal(r.code, 0, "diff must not error after pull: " + r.out);
     assert.match(r.out, /no differences — every tracked node matches the draft/, "in sync after pull: " + r.out);
     assert.ok(!r.out.includes("push pending"), "no false local drift: " + r.out);
-    // a real edit round-trips byte-exact (the Plan 32 invariant)
     writeFileSync(path.join(wfDir, "code", "compute.js"),
       read(wfDir, "code", "compute.js").replace("n * 2", "n * 2 + 0"));
     r = await cli("push");
@@ -377,7 +343,6 @@ try {
     r = await cli("pull");
     assert.equal(r.code, 0, r.out);
     assert.match(read(wfDir, "code", "compute.js"), /n \* 2 \+ 0/, "byte-exact round-trip");
-    // restore the seed body for later steps
     writeFileSync(path.join(wfDir, "code", "compute.js"),
       read(wfDir, "code", "compute.js").replace("n * 2 + 0", "n * 2"));
     r = await cli("push");
@@ -394,9 +359,6 @@ try {
     assert.equal(r.code, 0, r.out);
     const remote = await api("GET", `/api/v1/workflows/${wfId}`);
     const jsCode: string = remote.nodes.find((n: any) => n.id === "c1").parameters.jsCode;
-    // Plan 84: line 1 now, not the last line. A real instance is the only place
-    // that can prove the middot and the whole line survive a round-trip intact
-    // — TS-managed detection depends on the `@ts-n8n sha256:` inside it.
     assert.match(jsCode, /^\/\/ n8n-decanter · \S[^\n·]* · do not edit here · @ts-n8n sha256:[0-9a-f]{64}(?: · [^\n]*)?\n/, "provenance line must come back byte-intact: " + jsCode.slice(0, 200));
     assert.ok(!/\n\/\/ @ts-n8n sha256:[0-9a-f]{64}[ \t\n]*$/.test(jsCode), "and no trailing marker is written any more");
     r = await cli("pull");
@@ -424,22 +386,14 @@ try {
     ].join("\n"));
     let r = await cli("push");
     assert.equal(r.code, 0, r.out);
-    // pushes are draft-only now — the deliberate publish takes it live
     r = await cli("publish", wfId);
     assert.equal(r.code, 0, r.out);
-    // Plan 84 assumes nothing about the task-runner sandbox (Plan 14's history
-    // says not to): the deployed body starts with a comment line now, so prove
-    // on a real instance that a leading line comment in a function body runs.
     const deployed: string = (await api("GET", `/api/v1/workflows/${wfId}`)).nodes.find((n: any) => n.id === "c1").parameters.jsCode;
     assert.ok(deployed.startsWith("// n8n-decanter · "), "the artifact about to execute carries line 1");
-    const out = await webhook({ n: 21 }); // its own bounded poll covers webhook registration lag
+    const out = await webhook({ n: 21 });
     assert.deepEqual(out, [{ doubled: 42, plus: 121 }], `bundled node must compute through shared/ AND the npm package: ${JSON.stringify(out)}`);
   });
 
-  // Plan 24: a `.js` node with a top-level import goes through the same bundle
-  // as a `.ts` one. Plan 14's getter-neutering trap is a property of the
-  // sandbox, not of the source language, so only a real instance can show the
-  // `.js` bundle survives it too.
   await step("bundled .js imports execute in the real Code-node sandbox (Plan 24)", async () => {
     const tsFile = path.join(wfDir, "code", "compute.ts");
     const jsFile = path.join(wfDir, "code", "compute.js");
@@ -457,8 +411,6 @@ try {
       ].join("\n"));
       let r = await cli("push");
       assert.equal(r.code, 0, r.out);
-      // the previous step left a .ts-path marker on the remote, so this push is a
-      // marker-extension change (.ts → .js), not a two-way → one-way flip: no note
       assert.doesNotMatch(r.out, /now imports/, "a .ts → importing .js conversion is not a flip: " + r.out);
       r = await cli("publish", wfId);
       assert.equal(r.code, 0, r.out);
@@ -469,7 +421,6 @@ try {
       const out = await webhook({ n: 21 });
       assert.deepEqual(out, [{ doubled: 42, lang: "js" }], `bundled .js node must compute through shared/: ${JSON.stringify(out)}`);
     } finally {
-      // back to the .ts node the each-item step builds on
       if (existsSync(jsFile)) unlinkSync(jsFile);
       writeFileSync(tsFile, originalTs);
       writeFileSync(path.join(wfDir, "workflow.json"), originalSnapshot);
@@ -479,8 +430,6 @@ try {
   });
 
   await step("each-item mode: structure set by a second client, code + --publish by decanter", async () => {
-    // the node's `mode` is structure now (Plan 32) — n8n's side owns it; the
-    // public API PUT plays the second client here, then pull mirrors it
     const remote = await api("GET", `/api/v1/workflows/${wfId}`);
     await api("PUT", `/api/v1/workflows/${wfId}`, {
       name: remote.name,
@@ -497,7 +446,6 @@ try {
       "return { json: { doubled: double(n), mode: 'each' } };",
       "",
     ].join("\n"));
-    // draft-first: the live version must NOT change until --publish
     const liveBefore = (await api("GET", `/api/v1/workflows/${wfId}`)).activeVersionId;
     r = await cli("push");
     assert.equal(r.code, 0, r.out);
@@ -505,7 +453,7 @@ try {
     const between = await api("GET", `/api/v1/workflows/${wfId}`);
     assert.equal(between.activeVersionId, liveBefore, "activeVersionId untouched by a push");
     assert.notEqual(between.versionId, between.activeVersionId, "the draft diverged from the live version");
-    r = await cli("push", "--publish"); // no code change left — publish still runs
+    r = await cli("push", "--publish");
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /n8n activates it in the background/, r.out);
     const out = await webhook({ n: 5 });
@@ -533,7 +481,6 @@ try {
   });
 
   await step("drift guard vs a real second client; --force wins; pull re-baselines", async () => {
-    // second client: raw public-API PUT bumping the Compute code
     const remote = await api("GET", `/api/v1/workflows/${wfId}`);
     const put = {
       name: remote.name,
@@ -544,7 +491,6 @@ try {
       settings: remote.settings ?? {},
     };
     await api("PUT", `/api/v1/workflows/${wfId}`, put);
-    // local edit too -> conflict
     writeFileSync(path.join(wfDir, "code", "compute.ts"),
       read(wfDir, "code", "compute.ts").replace("mode: 'each'", "mode: 'forced'"));
     let r = await cli("push", wfId);
@@ -561,26 +507,20 @@ try {
   });
 
   await step("remote node rename (unicode, over raw MCP — the new-world path): pull reconciles, id stable, executes after publish", async () => {
-    // The rename verbs are retired: structure acts go through n8n's MCP
-    // (agent/skills side) and `pull` reconciles the local mirror. Do exactly
-    // that against the real instance.
     const { McpClient } = await import(pathToFileURL(path.join(PROJECT, "lib", "mcp.mts")).href);
     const mcpClient = new McpClient({ host: HOST, auth: { kind: "bearer", token: MCP } });
     await mcpClient.callTool("update_workflow", { workflowId: wfId, operations: [{ type: "renameNode", oldName: "Compute", newName: "Ümläut Nödé" }] });
     let r = await cli("pull", wfId);
     assert.equal(r.code, 0, r.out);
-    const renamed = JSON.parse(read(TMP, "decanter.config.json")); // config untouched by the reconcile
+    const renamed = JSON.parse(read(TMP, "decanter.config.json"));
     assert.ok(renamed.workflows.includes(wfId));
     assert.match(read(wfDir, "workflow.json"), /"Ümläut Nödé"/, "pull refreshed the snapshot");
     const remote = await api("GET", `/api/v1/workflows/${wfId}`);
     const c1 = remote.nodes.find((n: any) => n.id === "c1");
     assert.equal(c1.name, "Ümläut Nödé", "real n8n accepted the MCP rename — and the node id survived");
     assert.ok(remote.connections["Ümläut Nödé"], "n8n rewrote the connections server-side");
-    // the rename landed on the draft — publish takes it live for the webhook
     r = await cli("publish", wfId);
     assert.equal(r.code, 0, r.out);
-    // The code is unchanged, so the response alone can't tell the renamed
-    // version from the old one — the run's workflowVersionId can (Plan 95).
     const { out, exec, tries } = await webhookLive(wfId, { n: 3 });
     assert.deepEqual(out, [{ doubled: 6, mode: "forced" }], "workflow still executes after rename: " + JSON.stringify(out));
     assert.ok(exec.data?.resultData?.runData?.["Ümläut Nödé"], `the live run used the renamed node: ${Object.keys(exec.data?.resultData?.runData ?? {}).join(",")}`);
@@ -590,17 +530,6 @@ try {
     assert.match(r.out, /no differences — every tracked node matches the draft/, "in sync after rename round-trip: " + r.out);
   });
 
-  // Plan 64. The one claim this whole plan rests on is about SOMEONE ELSE'S
-  // software: n8n's MCP renameNode rewrites the node name and the connections
-  // and abandons every $('…') reference. Unit and e2e tests can only assert it
-  // against our own mock — this step is the only place that measures the real
-  // thing, so if n8n ever fixes it (the handler is under active refactor
-  // upstream), THIS is what fails, and that failure is the signal to revisit
-  // the plan, not a bug.
-  //
-  // Deliberately on a throwaway workflow: it is left broken on purpose, and the
-  // publish gates now refuse broken drafts, so reusing the suite's main
-  // workflow would poison every later step.
   let refWfId = "";
   await step("MCP rename against the REAL instance: connections follow, $('…') refs are abandoned — and the go-live gates refuse the result", async () => {
     const made = await api("POST", "/api/v1/workflows", {
@@ -609,8 +538,6 @@ try {
       nodes: [
         { id: "r1", name: "Start", type: "n8n-nodes-base.manualTrigger", typeVersion: 1, position: [0, 0], parameters: {} },
         { id: "r2", name: "Fetch", type: "n8n-nodes-base.code", typeVersion: 2, position: [220, 0], parameters: { jsCode: "return [{ json: { sku: 'a-1' } }];" } },
-        // a Code node referencing another BY NAME, and a non-Code node with an
-        // `=`-prefixed expression parameter — the two halves the field report saw
         { id: "r3", name: "Transform", type: "n8n-nodes-base.code", typeVersion: 2, position: [440, 0], parameters: { jsCode: "return $('Fetch').all();" } },
         { id: "r4", name: "Label", type: "n8n-nodes-base.set", typeVersion: 3.4, position: [660, 0],
           parameters: { mode: "manual", assignments: { assignments: [{ id: "a1", name: "sku", type: "string", value: "={{ $('Fetch').first().json.sku }}" }] } } },
@@ -631,15 +558,9 @@ try {
     const node = (id: string) => after.nodes.find((n: any) => n.id === id);
     assert.equal(node("r2").name, "Fetched", `real n8n accepted the rename (${IMAGE})`);
     assert.ok(after.connections.Fetched, "connections were rewritten — this half n8n DOES do");
-    // The load-bearing pair. If either flips, n8n changed and Plan 64's whole
-    // contract (docs, hook, gates) has to be revisited.
     assert.match(node("r3").parameters.jsCode, /\$\('Fetch'\)/, `n8n left the Code-node ref stale (${IMAGE}) — if this fails, n8n now rewrites refs and Plan 64 needs revisiting`);
     assert.match(node("r4").parameters.assignments.assignments[0].value, /\$\('Fetch'\)/, `n8n left the expression parameter stale (${IMAGE}) — same signal`);
 
-    // The gates that exist because of the above, against the real instance.
-    // Pull first — the verbs resolve a ref through the local mirror, and an
-    // agent would have it pulled anyway. Pull is a mirror: it faithfully brings
-    // the broken refs down rather than repairing them.
     const rPull = await cli("pull", refWfId);
     assert.equal(rPull.code, 0, rPull.out);
     const rPub = await cli("publish", refWfId);
@@ -679,7 +600,6 @@ try {
     });
     let got = await api("GET", `/api/v1/workflows/${wfId}`);
     assert.deepEqual(got.pinData, seed, `public API persists seeded pinData: ${JSON.stringify(got.pinData)}`);
-    // decanter's PUT never sends pinData — the server must keep its stored copy
     let r = await cli("pull", wfId);
     assert.equal(r.code, 0, r.out);
     r = await cli("push", wfId);
@@ -688,8 +608,6 @@ try {
     assert.deepEqual(got.pinData, seed, `pinData survives the round-trip: ${JSON.stringify(got.pinData)}`);
   });
 
-  // The Code node's current source path, read from its live placeholder — the
-  // rename step moved it to code/ümläut-nödé.ts, so nothing here may hardcode it.
   const computeSrc = (): string => {
     const node = JSON.parse(read(wfDir, "workflow.json")).nodes.find((n: any) => n.id === "c1");
     const rel = String(node?.parameters?.jsCode ?? "").match(/^\/\/@file:(.+)$/)?.[1];
@@ -704,9 +622,6 @@ try {
     const config = {
       configDir: TMP, root: ROOT, workflows: [wfId], commitOnPush: false, commitOnPull: false,
       requestTimeoutMs: 30_000, dataTables: true, liveMirror: true, backupLimit: 20, host: HOST, apiKey: KEY,
-      // This literal is passed to a dynamically imported watchWorkflow, so
-      // nothing typechecks it against DecanterConfig — spell the field out
-      // rather than leave it silently undefined (Plan 92).
       authMode: "credentials" as const,
     };
     const logs: string[] = [];
@@ -717,9 +632,7 @@ try {
     const liveBefore = (await api("GET", `/api/v1/workflows/${wfId}`)).activeVersionId;
     const handle = await watchWorkflow(mcpClient, config, wfId, {}, log);
     try {
-      // TMP is not a git repo — watch must warn and skip the startup pull
       assert.ok(logs.some((m) => m.includes("no git safety net")), logs.join("\n"));
-      // a code save reaches the DRAFT on the real instance…
       writeFileSync(srcFile, original.replace("mode: 'forced'", "mode: 'watched'"));
       let pushed = false;
       for (let i = 0; i < 20 && !pushed; i++) {
@@ -732,9 +645,6 @@ try {
       // normalizes quotes), so match the value, not the source spelling
       assert.match(remote.nodes.find((n: any) => n.id === "c1").parameters.jsCode, /watched/, "draft carries the save");
       assert.equal(remote.activeVersionId, liveBefore, "…and the LIVE version is untouched (draft-only)");
-      // a workflow.json save warns once and pushes nothing — assert the
-      // no-push half on the REAL server too (Plan 33): the draft versionId
-      // must not move, proving no update_workflow was issued
       const wfJson = path.join(wfDir, "workflow.json");
       const draftBefore = (await api("GET", `/api/v1/workflows/${wfId}`)).versionId;
       const logCount = logs.length;
@@ -745,7 +655,6 @@ try {
     } finally {
       await handle.close();
     }
-    // restore + take live so later webhook steps see the expected code
     writeFileSync(srcFile, original);
     let r = await cli("push", wfId, "--publish");
     assert.equal(r.code, 0, r.out);
@@ -755,9 +664,6 @@ try {
 
   await step("error surfaces: bad MCP token -> clean 401 guidance, unknown id -> clean not-found", async () => {
     const badEnv = { ...env, N8N_MCP_TOKEN: "definitely-wrong" };
-    // `diff` (Plan 59's replacement for `status`) is the cheapest instance read
-    // there is: never a gate, but a *thrown* error still exits 1 — which is
-    // exactly the failure surface under test here.
     try {
       await execFile(process.execPath, [CLI, "diff", wfId], { cwd: TMP, env: badEnv, encoding: "utf8" });
       assert.fail("must exit non-zero with a bad MCP token");
@@ -772,11 +678,6 @@ try {
     assert.match(r.out, /not found|permission/i, r.out);
   });
 
-  // Plan 87. The whole message split hangs on ONE assumption about the real
-  // server: that a spent refresh token comes back as `invalid_grant` and not
-  // as some other code. Mock tests cannot prove that — they answer what the
-  // test author decided. So this step registers a real OAuth client on the
-  // live instance and presents a refresh token n8n has never issued.
   await step("spent refresh token: real n8n says invalid_grant, and the CLI points at `init --reauth`", async () => {
     // RFC 7591 dynamic registration — unauthenticated by design, and the same
     // call `init`'s consent flow makes.
@@ -789,13 +690,10 @@ try {
       // wrong error entirely. Same body decanter's own consent flow registers.
       body: JSON.stringify({ client_name: "n8n-decanter smoke", redirect_uris: ["http://127.0.0.1:1/callback"], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none" }),
     });
-    const regText = await reg.text(); // read ONCE — a later .json() on a consumed body throws
+    const regText = await reg.text();
     assert.ok(reg.ok, `dynamic client registration must work: ${reg.status} ${regText.slice(0, 300)}`);
     const { client_id } = JSON.parse(regText) as { client_id: string };
 
-    // First, the raw fact, straight from n8n — asserted separately so a
-    // future n8n that changes the code fails HERE, naming the cause, rather
-    // than in the CLI assertion below where it would look like our bug.
     const grant = await fetch(`${HOST}/mcp-oauth/token`, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -804,10 +702,6 @@ try {
     const grantBody = (await grant.json().catch(() => ({}))) as { error?: string };
     assert.equal(grantBody.error, "invalid_grant", `n8n must call a dead refresh token invalid_grant, got ${grant.status} ${JSON.stringify(grantBody)}`);
 
-    // Now the same state through the CLI. N8N_MCP_TOKEN has to go from BOTH
-    // places it lives — the process env and the sync dir's `.env` — or the
-    // bearer path wins and the OAuth code under test never runs. (Dropping
-    // only the env var is how the first run of this step passed vacuously.)
     const authFile = path.join(TMP, ".decanter-auth.json");
     const envFile = path.join(TMP, ".env");
     const envBackup = readFileSync(envFile, "utf8");
@@ -826,27 +720,18 @@ try {
         }
       })();
       assert.equal(code, 1, "a dead session must exit non-zero: " + out);
-      // Guards against the vacuous pass: if a bearer token were still in play
-      // the command would simply succeed, and every assertion below would be
-      // testing nothing.
       assert.ok(!/no differences/.test(out), "the OAuth path must be the one under test, not a surviving bearer token: " + out);
       assert.match(out, /spent or was revoked/, "the cause is named: " + out);
       assert.match(out, /n8n-decanter init --reauth/, "and the fix is a command that re-mints: " + out);
-      // The defect this plan fixes: a BARE `init` reuses this very file and
-      // re-probes with the same dead token, which is how a user ends up
-      // deleting credentials by hand.
       assert.ok(!/n8n-decanter init(?! --reauth)/.test(out), "the dead-end advice must be gone: " + out);
       assert.ok(!out.includes("    at "), "no stack trace without DEBUG: " + out);
     } finally {
-      // Later steps share this dir — put the working credentials back.
       writeFileSync(envFile, envBackup);
       rmSync(authFile, { force: true });
     }
   });
 
   await step("mcp serve: guard-proxy against the REAL instance — reads pass, a jsCode write is blocked (Plan 33); live mirror auto-refreshes the snapshot (Plan 51 Part A)", async () => {
-    // the live mirror needs git as its safety net (commit-before-pull); the
-    // shared smoke dir isn't a repo, so make it one before the guard boots
     await execFile("git", ["init"], { cwd: TMP });
     await execFile("git", ["-C", TMP, "config", "user.email", "smoke@test"]);
     await execFile("git", ["-C", TMP, "config", "user.name", "smoke"]);
@@ -857,9 +742,6 @@ try {
     proc.stdout.on("data", (c: Buffer) => (out += c.toString()));
     proc.stderr.on("data", (c: Buffer) => (out += c.toString()));
     try {
-      // Wait for the session secret, not "listening on": the config snippet
-      // carrying it prints several lines later and can arrive in a later
-      // chunk — the 2.31.4 cron run of 2026-10-19 broke off mid-banner.
       for (let i = 0; i < 40 && !/"Authorization": "Bearer [^"]+"/.test(out); i++) await sleep(250);
       const url = out.match(/listening on (http:\/\/127\.0\.0\.1:\d+\/mcp-server\/http)/)?.[1];
       const secret = out.match(/"Authorization": "Bearer ([^"]+)"/)?.[1];
@@ -880,7 +762,6 @@ try {
         return { status: res.status, text, session: res.headers.get("mcp-session-id") ?? session };
       };
       const parseResult = (text: string) => {
-        // plain JSON or SSE data: lines — take the last data: payload
         const line = text.startsWith("event:") || text.includes("\ndata:") || text.startsWith("data:")
           ? text.split("\n").filter((l) => l.startsWith("data:")).pop()!.slice(5)
           : text;
@@ -896,13 +777,11 @@ try {
       const notified = await rpc({ jsonrpc: "2.0", method: "notifications/initialized" }, session);
       session = notified.session ?? session;
 
-      // a read passes through and returns the real workflow (with jsCode)
       const details = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "get_workflow_details", arguments: { workflowId: wfId } } }, session);
       assert.equal(details.status, 200, details.text);
       const detailsMsg = parseResult(details.text);
       assert.ok(JSON.stringify(detailsMsg).includes("jsCode"), "read passed through to the real instance");
 
-      // a jsCode write is blocked in-band, and the instance never sees it
       const before = (await api("GET", `/api/v1/workflows/${wfId}`)).nodes.find((n: any) => n.name === "Ümläut Nödé").parameters.jsCode;
       const write = await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "update_workflow", arguments: { workflowId: wfId, operations: [{ type: "updateNodeParameters", nodeName: "Ümläut Nödé", parameters: { jsCode: "return [{json:{hacked:true}}]" } }] } } }, session);
       assert.equal(write.status, 200, write.text);
@@ -912,43 +791,31 @@ try {
       const after = (await api("GET", `/api/v1/workflows/${wfId}`)).nodes.find((n: any) => n.name === "Ümläut Nödé").parameters.jsCode;
       assert.equal(after, before, "the write never reached n8n");
 
-      // a structure op (rename there and back) passes through to the real instance
       const rename = await rpc({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "update_workflow", arguments: { workflowId: wfId, operations: [{ type: "renameNode", oldName: "Ümläut Nödé", newName: "Proxy Renamed" }] } } }, session);
       assert.equal(parseResult(rename.text).result?.isError ?? false, false, "structure op passed: " + rename.text);
       assert.ok((await api("GET", `/api/v1/workflows/${wfId}`)).nodes.some((n: any) => n.name === "Proxy Renamed"), "rename landed via the proxy");
 
-      // live mirror (Plan 51 Part A): the guard schedules a debounced background
-      // pull after forwarding the rename — the local snapshot must refresh to
-      // "Proxy Renamed" with NO manual pull. Poll (debounce + pull are async).
       let mirrored = false;
       for (let i = 0; i < 40 && !mirrored; i++) {
         await sleep(250);
         try {
           mirrored = JSON.parse(read(wfDir, "workflow.json")).nodes.some((n: any) => n.name === "Proxy Renamed");
         } catch {
-          // a mid-write snapshot — retry
         }
       }
       assert.ok(mirrored, "live mirror auto-refreshed workflow.json to the forwarded rename (no manual pull)");
       await rpc({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "update_workflow", arguments: { workflowId: wfId, operations: [{ type: "renameNode", oldName: "Proxy Renamed", newName: "Ümläut Nödé" }] } } }, session);
       assert.ok((await api("GET", `/api/v1/workflows/${wfId}`)).nodes.some((n: any) => n.name === "Ümläut Nödé"), "rename reverted");
-      // the local .ts source references the old name — refresh the snapshot/state
       let r = await cli("pull", wfId);
       assert.equal(r.code, 0, r.out);
-      // Plan 64 task 3c: a raw publish_workflow through the guard is refused
-      // when the draft would go live broken — the bypass around the `publish`
-      // verb. Uses the throwaway workflow the rename step deliberately broke.
       const badPublish = await rpc({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "publish_workflow", arguments: { workflowId: refWfId } } }, session);
       const badMsg = parseResult(badPublish.text);
       assert.equal(badMsg.result?.isError, true, "guard must refuse a publish that would go live broken: " + badPublish.text);
       assert.match(JSON.parse(badMsg.result.content[0].text).error, /dangling reference\(s\) on the draft of .* would go live/);
       assert.notEqual((await api("GET", `/api/v1/workflows/${refWfId}`)).active, true, "the instance never published it");
-      // …and a clean one still passes through, so the gate is not a blanket block
       const okPublish = await rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "publish_workflow", arguments: { workflowId: wfId } } }, session);
       assert.notEqual(parseResult(okPublish.text).result?.isError, true, "a clean draft still publishes through the guard: " + okPublish.text);
 
-      // the two renames bumped the DRAFT versionId; re-publish so the suite's
-      // "published & in sync" precondition holds for the steps after this one
       r = await cli("publish", wfId);
       assert.equal(r.code, 0, r.out);
     } finally {
@@ -959,8 +826,6 @@ try {
   await step("executions API: shape matches what Plan 3 C designs against", async () => {
     const page = await api("GET", "/api/v1/executions?includeData=true&limit=5");
     assert.ok(Array.isArray(page.data) && page.data.length > 0, "executions recorded");
-    // by id: the run the rename step triggered on the renamed version — the
-    // list's newest success can be an older run (Plan 95)
     assert.ok(renamedExecId, "the rename step recorded its execution id");
     const exec = await api("GET", `/api/v1/executions/${renamedExecId}?includeData=true`);
     assert.equal(exec.workflowId, wfId);
@@ -973,8 +838,6 @@ try {
   });
 
   await step("version fields: GET carries versionId (draft) and activeVersionId (published)", async () => {
-    // Plan 20 task 2 live gate: both fields present; activeVersionId == versionId
-    // on an in-sync published workflow (wfId has been pushed while active).
     const remote = await api("GET", `/api/v1/workflows/${wfId}`);
     assert.equal(typeof remote.versionId, "string", "2.x GET carries the draft versionId");
     assert.ok("activeVersionId" in remote, "2.x GET carries activeVersionId");
@@ -983,18 +846,11 @@ try {
   });
 
   await step("MCP read semantics: draft, published, AND superseded versions are all readable over MCP", async () => {
-    // Corrects the retired claim that "get_workflow_version returns metadata
-    // without node params, so published content can't be read back over MCP".
-    // Timeline on a dedicated workflow: V1→publish→V2→publish→V3-draft, then
-    // read every version back and assert the jsCode each returns. get_workflow_
-    // history is the index (metadata only); get_workflow_version is the content.
     const { McpClient, getWorkflowDetails, updateWorkflow, publishWorkflowMcp } = await import(
       pathToFileURL(path.join(PROJECT, "lib", "mcp.mts")).href
     );
     const rs = new McpClient({ host: HOST, auth: { kind: "bearer", token: MCP } });
     const JS = (v: number) => `// READSEM_V${v}\nreturn [{ json: { v: ${v} } }];\n`;
-    // deno-lint style: pull the code-node jsCode tag out of whichever shape
-    // (details = {nodes}, version = {nodes}, activeVersion = {nodes})
     const tagOf = (wf: any): string => {
       const nodes = wf?.nodes ?? wf?.workflow?.nodes ?? [];
       const code = nodes.find((n: any) => n?.type === "n8n-nodes-base.code")?.parameters?.jsCode;
@@ -1002,8 +858,6 @@ try {
       return m ? m[0].replace("READSEM_", "") : "<none>";
     };
 
-    // webhook trigger so it can ACTIVATE (a manual-only trigger can't publish,
-    // so there'd be no activeVersionId and no draft/published split to test)
     const created = await api("POST", "/api/v1/workflows", {
       name: "Smoke ReadSemantics",
       nodes: [
@@ -1017,41 +871,33 @@ try {
     const rsId: string = created.id;
     await enableMcpAccess(rsId);
 
-    // V1 → publish → verA (becomes SUPERSEDED after the next publish)
     await publishWorkflowMcp(rs, rsId);
     const verA = ((await getWorkflowDetails(rs, rsId)) as any).activeVersionId as string;
-    // V2 → publish → verB (the ACTIVE/published version)
     await updateWorkflow(rs, rsId, [{ type: "updateNodeParameters", nodeName: "Compute", parameters: { jsCode: JS(2) } }]);
     await publishWorkflowMcp(rs, rsId);
     const verB = ((await getWorkflowDetails(rs, rsId)) as any).activeVersionId as string;
-    // V3 → leave unpublished → verC (the DRAFT tip)
     await updateWorkflow(rs, rsId, [{ type: "updateNodeParameters", nodeName: "Compute", parameters: { jsCode: JS(3) } }]);
     const details: any = await getWorkflowDetails(rs, rsId);
     const verC = details.versionId as string;
     assert.equal(new Set([verA, verB, verC]).size, 3, `three distinct version ids: ${verA}/${verB}/${verC}`);
 
-    // ONE get_workflow_details carries BOTH the draft tip and the published version
     assert.equal(tagOf(details), "V3", "get_workflow_details.nodes is the draft tip (V3)");
     assert.equal(tagOf(details.activeVersion), "V2", "get_workflow_details.activeVersion is the published version (V2)");
 
-    // get_workflow_version returns full node params for ANY version — incl. the superseded one
     const readVer = (versionId: string) => rs.callTool("get_workflow_version", { workflowId: rsId, versionId });
     assert.equal(tagOf(await readVer(verA)), "V1", "SUPERSEDED published version is readable over MCP (V1)");
     assert.equal(tagOf(await readVer(verB)), "V2", "active published version readable over MCP (V2)");
     assert.equal(tagOf(await readVer(verC)), "V3", "draft tip readable by version id (V3)");
 
-    // get_workflow_history is the INDEX: it lists versions but carries NO node params
     const hist: any = await rs.callTool("get_workflow_history", { workflowId: rsId });
     const versions: any[] = hist.versions ?? hist.data ?? [];
     assert.ok(versions.length >= 3, `get_workflow_history lists every version (>=3): got ${versions.length}`);
     assert.ok(!JSON.stringify(hist).includes("READSEM_V"), "get_workflow_history is metadata-only (no node params)");
 
-    await deleteWorkflow(rsId); // tidy up
+    await deleteWorkflow(rsId);
   });
 
   await step("lifecycle: workflow born over raw MCP → pull → publish → unpublish → archive round-trip", async () => {
-    // The create verb is retired — the agent path: create over n8n's MCP
-    // (validate_workflow gate is the skills' discipline), then pull the id.
     const { McpClient } = await import(pathToFileURL(path.join(PROJECT, "lib", "mcp.mts")).href);
     const mcpRaw = new McpClient({ host: HOST, auth: { kind: "bearer", token: MCP } });
     const created0 = (await mcpRaw.callTool("create_workflow_from_code", { code: 'workflow("smoke-lifecycle", "Smoke Lifecycle")' })) as { workflowId: string };
@@ -1065,8 +911,6 @@ try {
     assert.equal(remote.active, false, "born unpublished");
     assert.equal(remote.activeVersionId, null, "unpublished → no active version");
 
-    // give it a trigger so it can go live — structure is n8n's job now, the
-    // public API PUT plays the second client; pull mirrors it
     await api("PUT", `/api/v1/workflows/${lifeId}`, {
       name: "Smoke Lifecycle",
       nodes: [{ id: "lh1", name: "Hook", type: "n8n-nodes-base.webhook", typeVersion: 2, position: [0, 0], parameters: { httpMethod: "POST", path: "smoke-life-hook" } }],
@@ -1079,51 +923,36 @@ try {
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /code already in sync|unpublished draft/, "push to an unpublished workflow stays draft: " + r.out);
 
-    // publish → live; activeVersionId now matches the draft
     r = await cli("publish", lifeId);
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /published "Smoke Lifecycle" \([^)]+\) — n8n activates it in the background/);
     remote = await api("GET", `/api/v1/workflows/${lifeId}`);
     assert.equal(remote.active, true, "publish took it live");
     assert.equal(remote.activeVersionId, remote.versionId, "publish set activeVersionId to the draft");
-    // publish again → no-op-with-a-note
     r = await cli("publish", lifeId);
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /is already published/);
 
-    // unpublish → draft only
     r = await cli("unpublish", lifeId);
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /unpublished "Smoke Lifecycle" \([^)]+\) — draft only/);
     remote = await api("GET", `/api/v1/workflows/${lifeId}`);
     assert.equal(remote.active, false, "unpublish returned it to draft-only");
-    // Plan 33: assert the AFTER-unpublish shape too (only the born-unpublished
-    // case was pinned before) — the real server nulls activeVersionId
     assert.equal(remote.activeVersionId, null, "unpublish clears activeVersionId on the real server");
 
-    // archive is n8n's act now (agent/UI): raw MCP archive_workflow; the
-    // workflow survives on the server (isArchived), NOT hard-deleted
     await mcpRaw.callTool("archive_workflow", { workflowId: lifeId });
     remote = await api("GET", `/api/v1/workflows/${lifeId}`);
     assert.equal(remote.isArchived, true, "archived on the server");
     assert.equal(remote.active, false, "stays unpublished");
     assert.ok(existsSync(path.join(lifeDir, ".decanter.json")), "local folder left untouched as the git record");
-    // archived workflows refuse MCP access (archived-first gate, real server text)
     r = await cli("pull", lifeId);
     assert.equal(r.code, 1);
     assert.match(r.out, /is archived and cannot be accessed/);
-    // tidy up: the public API hard delete still works for cleanup (not a CLI surface)
     await deleteWorkflow(lifeId);
     const gone = await fetch(`${HOST}/api/v1/workflows/${lifeId}`, { headers: { "X-N8N-API-KEY": KEY } });
     assert.equal(gone.status, 404, "cleanup delete succeeded");
   });
 
-  // The publish success line promises the previous version runs "for a second
-  // or two" at most (lib/lifecycle.mts publishedNote). This step measures that
-  // on every smoke run: a publish over raw MCP, then the webhook straight away.
-  // The response body carries a per-round tag, so it names the version that
-  // ran without trusting the executions list. It only fails past the 20 s
-  // budget; a lag (or none, on n8n before 2.40) is logged, not asserted.
   await step("activation lag: a webhook straight after a raw MCP publish — logged, not asserted (n8n 2.40+ activates in the background)", async () => {
     const made = await api("POST", "/api/v1/workflows", {
       name: "smoke activation lag",
@@ -1150,7 +979,6 @@ try {
       const text = await res.text();
       return res.ok && text ? (JSON.parse(text)?.[0]?.tag ?? null) : null;
     };
-    /** Publish `tag` and return [ms until a call ran it, calls that ran something older]. */
     const publishAndWait = async (tag: string): Promise<[number, number]> => {
       await mcpLag.callTool("update_workflow", { workflowId: lagId, operations: [{ type: "updateNodeParameters", nodeName: "Tag", parameters: { jsCode: `return [{ json: { tag: '${tag}' } }];\n` } }] });
       await mcpLag.callTool("publish_workflow", { workflowId: lagId });
@@ -1170,14 +998,10 @@ try {
     await deleteWorkflow(lagId);
   });
 
-  // Plan 21 authoring verbs against real n8n. A dedicated workflow (not the
-  // heavily-mutated Smoke WF) so the assertions stay clean, torn down at the
-  // end of the step. (The duplicate verb died in Plan 33 — no clone step.)
   let authId = "";
   let authDir = "";
 
   await step("add: a scaffolded Code node executes in the real n8n sandbox", async () => {
-    // fresh Webhook -> Respond skeleton (no code node yet); add mints the node
     const created = await api("POST", "/api/v1/workflows", {
       name: "Smoke Authoring",
       nodes: [
@@ -1191,13 +1015,10 @@ try {
     });
     authId = created.id;
     authDir = path.join(ROOT, "smoke-authoring");
-    await enableMcpAccess(authId); // API-born → gated until opted in
+    await enableMcpAccess(authId);
     let r = await cli("pull", authId);
     assert.equal(r.code, 0, r.out);
 
-    // the guarded authoring loop: the agent adds a Code node over raw MCP
-    // WITHOUT jsCode (the guard blocks code in addNode); pull lands it as an
-    // empty file; the code itself rides the file + push flow
     const { McpClient } = await import(pathToFileURL(path.join(PROJECT, "lib", "mcp.mts")).href);
     const mcpRaw = new McpClient({ host: HOST, auth: { kind: "bearer", token: MCP } });
     await mcpRaw.callTool("update_workflow", { workflowId: authId, operations: [{ type: "addNode", node: { name: "Enrich", type: "n8n-nodes-base.code", typeVersion: 2, position: [220, 0], parameters: { mode: "runOnceForAllItems" } } }] });
@@ -1207,8 +1028,6 @@ try {
     const born = await api("GET", `/api/v1/workflows/${authId}`);
     assert.ok(born.nodes.some((n: any) => n.name === "Enrich"), "the scaffold exists in n8n already");
 
-    // wire it into the chain: Webhook -> Enrich -> Respond — wiring is
-    // structure, so the second client (API PUT) does it; pull mirrors
     await api("PUT", `/api/v1/workflows/${authId}`, {
       name: born.name,
       nodes: born.nodes,
@@ -1220,31 +1039,24 @@ try {
     });
     r = await cli("pull", authId);
     assert.equal(r.code, 0, r.out);
-    // Plan 59: the compliance guard's own view is `preflight --offline` — the
-    // static tier alone (layout + types), no instance contact, no engine.
     r = await cli("preflight", authId, "--offline");
     assert.equal(r.code, 0, "wired scaffold must stay compliant: " + r.out);
     assert.match(r.out, /layout compliant/, "the layout check is what passed: " + r.out);
 
-    // the code itself rides the file + push flow (seeding the born-empty node)
     writeFileSync(path.join(authDir, "code", "enrich.js"), "for (const item of $input.all()) {\n  item.json.myNewField = 1;\n}\nreturn $input.all();\n");
     r = await cli("push", authId);
     assert.equal(r.code, 0, "push seeds the born-empty node: " + r.out);
-    r = await cli("publish", authId); // make the webhook live
+    r = await cli("publish", authId);
     assert.equal(r.code, 0, r.out);
 
-    // trigger it: the seeded body (item.json.myNewField = 1) must run in
-    // n8n's real Code-node sandbox on the webhook item
     const out = await webhook({ n: 21 }, "smoke-auth-hook");
     assert.equal(out[0]?.myNewField, 1, "seeded body executed in the sandbox: " + JSON.stringify(out).slice(0, 300));
     assert.equal(out[0]?.body?.n, 21, "scaffold was correctly wired between Webhook and Respond");
 
-    // tidy up the authoring workflow (the container is ephemeral, but keep it clean)
     await deleteWorkflow(authId);
   });
 
   await step("backup: create captures a redeployable export; restore preserves node ids and executes after publish (Plan 51 Part B)", async () => {
-    // a self-contained Webhook -> Code -> Respond flow with a unique path
     const created = await api("POST", "/api/v1/workflows", {
       name: "Smoke Backup",
       nodes: [
@@ -1262,7 +1074,6 @@ try {
     assert.equal(r.code, 0, r.out);
     const backupDir = path.join(ROOT, "smoke-backup");
 
-    // create → one file in backups/ (REST-sourced, jsCode placeholdered)
     r = await cli("backup", "create", srcId);
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /backed up "Smoke Backup"/);
@@ -1270,7 +1081,6 @@ try {
     assert.equal(files.length, 1, "one backup file written: " + r.out);
     assert.match(JSON.parse(read(backupDir, "backups", files[0])).nodes.find((n: any) => n.type === "n8n-nodes-base.code").parameters.jsCode, /^\/\/@file:code\//, "jsCode kept as a placeholder");
 
-    // restore → a NEW, unpublished workflow with node ids preserved
     r = await cli("backup", "restore", srcId);
     assert.equal(r.code, 0, r.out);
     const newId = r.out.match(/new workflow (\S+) \(unpublished\)/)?.[1];
@@ -1280,7 +1090,6 @@ try {
     assert.deepEqual(restored.nodes.filter((n: any) => n.type === "n8n-nodes-base.code").map((n: any) => n.id), srcCodeIds, "node ids preserved through the REST GET→POST round-trip");
     assert.ok(!restored.nodes.find((n: any) => n.type === "n8n-nodes-base.code").parameters.jsCode.startsWith("//@file:"), "jsCode re-inlined on restore");
 
-    // executes after publish: retire the source (frees the webhook path), publish + trigger the restored copy
     await deleteWorkflow(srcId);
     await enableMcpAccess(newId);
     r = await cli("publish", newId);
@@ -1292,9 +1101,6 @@ try {
   });
 
   await step("executions stale-fixture warning: fires on a version mismatch, silent on a match", async () => {
-    // Plan 20 task 5, against real execution data: read one real execution's
-    // recorded (published) version, then drive the local draft versionId to a
-    // mismatch and to a match.
     const page = await api("GET", `/api/v1/executions?includeData=true&limit=1&workflowId=${wfId}`);
     const ran: string = page.data[0]?.workflowVersionId;
     assert.equal(typeof ran, "string", "an execution with a recorded version exists");
@@ -1310,24 +1116,16 @@ try {
     r = await cli("executions", wfId, "--limit", "1");
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, new RegExp(`captured executions ran published version ${ran}; your draft is stale-draft-marker`), r.out);
-    setDraft(ran); // draft now matches the execution's version → silent
+    setDraft(ran);
     r = await cli("executions", wfId, "--limit", "1");
     assert.equal(r.code, 0, r.out);
     assert.ok(!r.out.includes("may not match the code"), "matching version is silent: " + r.out);
   });
 
-  // ---------- richer execution roundtrips: the CLI executions verb end-to-end ----------
-  // The steps above run wfId over the webhook and read the raw executions API;
-  // these drive the `executions` verb itself — capture real run JSON to disk,
-  // fetch by id, filter success vs. a genuine error run, and prove captured
-  // data doubles as a `run` fixture (PLAN's "convenience data / fixtures").
-
   const execFiles = (dir: string): string[] => {
     const outDir = path.join(dir, "executions");
     return existsSync(outDir) ? readdirSync(outDir).filter((f) => /^\d+\.json$/.test(f)) : [];
   };
-  // Tolerant POST: returns the status without demanding a usable response —
-  // used to drive a *failing* run, where the Respond node is never reached.
   const fireHook = async (payload: unknown): Promise<number> => {
     const res = await fetch(`${HOST}/webhook/smoke-hook`, {
       method: "POST",
@@ -1344,14 +1142,10 @@ try {
     assert.match(r.out, /execution/, r.out);
     const files = execFiles(wfDir);
     assert.ok(files.length > 0, "at least one <id>.json landed: " + r.out);
-    // the dir must self-ignore: execution JSON can carry credentials/PII and
-    // sits inside the commit-on-pull/push pathspec
     assert.equal(read(wfDir, "executions", ".gitignore"), "*\n", "executions/.gitignore is '*'");
     assert.match(r.out, /gitignored/, "the CLI flags the data as gitignored temp: " + r.out);
     const one = JSON.parse(read(wfDir, "executions", files[0]));
     assert.equal(one.status, "success");
-    // executions are historical snapshots — an old page entry may predate the
-    // rename, so anchor on the never-renamed Webhook node, not the Code node
     const runData = one.data?.resultData?.runData;
     assert.ok(runData?.Webhook, `captured JSON keyed by node name: ${runData && Object.keys(runData).join(",")}`);
   });
@@ -1359,9 +1153,9 @@ try {
   await step("executions by id: a numeric ref self-routes to its workflow folder", async () => {
     const page = await api("GET", `/api/v1/executions?limit=1&workflowId=${wfId}`);
     const id = String(page.data[0].id);
-    let r = await cli("executions", wfId, "clean"); // pin the single fetched file
+    let r = await cli("executions", wfId, "clean");
     assert.equal(r.code, 0, r.out);
-    r = await cli("executions", id); // no workflow ref — the id decides the folder
+    r = await cli("executions", id);
     assert.equal(r.code, 0, r.out);
     const file = path.join(wfDir, "executions", `${id}.json`);
     assert.ok(existsSync(file), `execution ${id} landed by id: ` + r.out);
@@ -1369,10 +1163,8 @@ try {
   });
 
   await step("error executions: a throwing run is captured; --status filters success from error", async () => {
-    // fresh baseline — the stale-fixture step left workflow.json's versionId edited
     let r = await cli("pull", wfId);
     assert.equal(r.code, 0, r.out);
-    // a Code node that fails on demand: `{ fail: true }` throws before Respond
     writeFileSync(computeSrc(), [
       'import { double } from "../../../shared/math";',
       "const body = ($json.body ?? {}) as { n?: number; fail?: boolean };",
@@ -1380,14 +1172,11 @@ try {
       "return { json: { doubled: double(Number(body.n ?? 0)), mode: 'forced' } };",
       "",
     ].join("\n"));
-    r = await cli("push", wfId, "--publish"); // draft-first: publish takes it live
+    r = await cli("push", wfId, "--publish");
     assert.equal(r.code, 0, r.out);
-    // one success (the polling helper also confirms webhook re-registration)…
     const ok = await webhook({ n: 9 });
     assert.deepEqual(ok, [{ doubled: 18, mode: "forced" }], JSON.stringify(ok));
-    // …and one failure that records an error execution
     await fireHook({ fail: true });
-    // error execution can lag the 500 — poll the API for it (9s budget)
     let errId = "";
     for (let i = 0; i < 12 && !errId; i++) {
       const page = await api("GET", `/api/v1/executions?status=error&limit=1&workflowId=${wfId}`);
@@ -1395,7 +1184,6 @@ try {
       if (!errId) await sleep(750);
     }
     assert.ok(errId, "an error execution was recorded for the throwing run");
-    // --status=error captures only failures, thrown message intact
     r = await cli("executions", wfId, "clean");
     assert.equal(r.code, 0, r.out);
     r = await cli("executions", wfId, "--status", "error", "--limit", "5");
@@ -1405,7 +1193,6 @@ try {
     for (const f of files) assert.equal(JSON.parse(read(wfDir, "executions", f)).status, "error", `--status=error only captures failures (${f})`);
     const message = JSON.parse(read(wfDir, "executions", `${errId}.json`)).data?.resultData?.error?.message ?? "";
     assert.match(message, /intentional smoke failure/, `thrown message survives into captured JSON: ${message}`);
-    // --status=success is the complement: never the failure we just captured
     r = await cli("executions", wfId, "clean");
     assert.equal(r.code, 0, r.out);
     r = await cli("executions", wfId, "--status", "success", "--limit", "5");
@@ -1416,13 +1203,10 @@ try {
   });
 
   await step("captured executions are valid run fixtures — the edit loop closes offline", async () => {
-    // PLAN's promise: fetched execution data doubles as a `run` fixture. Feed a
-    // real recorded run's *input* back through `run` and assert the offline
-    // result matches the *recorded live output*.
     const page = await api("GET", `/api/v1/executions?includeData=true&status=success&limit=1&workflowId=${wfId}`);
     const runData = page.data[0].data.resultData.runData;
-    const input = runData.Webhook[0].data.main[0];              // what the Code node received
-    const recordedOut = runData["Ümläut Nödé"][0].data.main[0]; // what it produced live
+    const input = runData.Webhook[0].data.main[0];
+    const recordedOut = runData["Ümläut Nödé"][0].data.main[0];
     const n = Number(input[0].json.body.n ?? 0);
     const fixture = path.join(TMP, "captured.fixture.json");
     writeFileSync(fixture, JSON.stringify({ input }, null, 2));
@@ -1433,19 +1217,13 @@ try {
   });
 
   await step("test verb: bare is static, --execution runs pinned on the REAL instance (Plan 33 + Plan 64)", async () => {
-    // captures from the previous steps are still on disk; local == draft ==
-    // published, so the non-TTY run tests the draft as-is and the
-    // deterministic Code node must reproduce its captured output exactly
     const draftBefore = (await api("GET", `/api/v1/workflows/${wfId}`)).versionId;
-    // Plan 64: bare `test` grades the draft statically and runs NOTHING — even
-    // with usable captures sitting right there, which is what it used to pick up.
     const rStatic = await cli("test", wfId);
     assert.equal(rStatic.code, 0, rStatic.out);
     assert.match(rStatic.out, /statically clean/, rStatic.out);
     assert.match(rStatic.out, /nothing was executed/, rStatic.out);
     assert.doesNotMatch(rStatic.out, /pinned from capture/, "bare test must not pin: " + rStatic.out);
 
-    // newest capture on disk — the id the removed fallback used to pick silently
     const execId = readdirSync(path.join(wfDir, "executions"))
       .filter((f) => /^\d+\.json$/.test(f))
       .map((f) => Number(f.replace(".json", "")))
@@ -1483,26 +1261,16 @@ try {
       assert.ok("startedAt" in row && "stoppedAt" in row, "rows carry startedAt/stoppedAt timing");
     }
 
-    // the verb itself: default depth (static + instance reads) against the real
-    // instance, as JSON. Read-only — the draft version must not move.
-    // Plan 60 (#162) removed the instance `test` stage from preflight: it graded
-    // the DRAFT while every other stage graded local files, so one score
-    // described two different versions. The order is now
-    // preflight -> push -> test -> publish.
     const draftBefore = (await api("GET", `/api/v1/workflows/${wfId}`)).versionId;
     const r = await cli("preflight", wfId, "--json");
     assert.equal(r.code, 0, r.out);
     const report = JSON.parse(r.out.slice(r.out.indexOf("{")));
-    // Plan 59 replaced the `profile` string with the two resolved depth flags —
-    // the breaking half of the --json contract agents key on.
     assert.deepEqual(report.flags, { simulate: false, offline: false }, "bare preflight resolves to both flags off: " + JSON.stringify(report.flags));
     assert.ok(!("profile" in report), "the retired profile field is gone, not merely unused");
     assert.ok(["ready", "caution"].includes(report.verdict), "a healthy in-sync workflow is ready/caution: " + report.verdict);
     for (const id of ["connect", "access", "parity"]) {
       assert.ok(report.checks.find((c: any) => c.id === id && c.status === "pass"), `${id} passed: ` + JSON.stringify(report.checks.find((c: any) => c.id === id)));
     }
-    // and the stage is GONE, not merely skipped — against a real instance this
-    // is the assertion that would catch it creeping back in
     assert.ok(!report.checks.some((c: any) => c.id === "test"), "the instance test stage is not a preflight check");
     assert.ok(!report.coverage.ran.includes("test") && !report.coverage.skipped.some((s: any) => s.id === "test"), "and is absent from coverage");
     assert.equal((await api("GET", `/api/v1/workflows/${wfId}`)).versionId, draftBefore, "preflight mutated nothing");
@@ -1524,7 +1292,6 @@ try {
     for (const k of ["withSchemaFromExecution", "withSchemaFromDefinition", "withoutSchema", "skipped", "total"] as const) {
       assert.equal(typeof pin.coverage[k], "number", `coverage.${k} is a number`);
     }
-    // and through the CLI: a bare --scaffold writes schema-annotated fills, no data
     const r = await cli("scenario", "create", wfId, "scaffolded", "--scaffold");
     assert.equal(r.code, 0, r.out);
     assert.match(r.out, /scaffold coverage/, r.out);
@@ -1542,11 +1309,6 @@ try {
   });
 
   await step("data-tables: read verb round-trips schema + rows; filter/sort narrow server-side; no-scope key 403s (Plan 25)", async () => {
-    // Endpoints, field shapes, and the exact read scope names are the version-
-    // fragile part this step pins against the real instance (memory:
-    // plan25-datatables-api-facts). Seed a table + rows via the public API
-    // (write scopes on the smoke key), then read it back only through the CLI.
-    //
     // Feature-detect first: the data-tables public API is newer than the oldest
     // n8n the matrix boots. On a version without it the endpoint 404s — soft-skip
     // so the floor version stays green (verified present on 2.31.4).
@@ -1562,7 +1324,6 @@ try {
     });
     const tableId = table.id;
     assert.ok(tableId, "created data table has an id");
-    // id is an alphanumeric token like a workflow id, not a number
     assert.match(String(tableId), /^[A-Za-z0-9]{8,}$/, "data-table id is an opaque token: " + tableId);
     const inserted = await api("POST", `/api/v1/data-tables/${tableId}/rows`, {
       data: [{ status: "active", total: 10 }, { status: "closed", total: 20 }, { status: "active", total: 30 }],
@@ -1573,7 +1334,6 @@ try {
     rmSync(dtRoot, { recursive: true, force: true });
     let r = await cli("data-tables", "Smoke DT");
     assert.equal(r.code, 0, r.out);
-    // one folder for the table; self-ignored so it can't reach git
     const slugDir = readdirSync(dtRoot).map((d) => path.join(dtRoot, d)).find((p) => existsSync(path.join(p, "rows.json")));
     assert.ok(slugDir, "a table folder with rows.json was written: " + r.out);
     assert.equal(read(dtRoot, ".gitignore"), "*\n");
@@ -1585,7 +1345,6 @@ try {
     assert.equal(meta.rowCount, 3);
     assert.equal(meta.name, "Smoke DT");
 
-    // --filter narrows rows SERVER-SIDE (the API applies it, not the CLI)
     rmSync(dtRoot, { recursive: true, force: true });
     r = await cli("data-tables", "Smoke DT", "--filter", '{"type":"and","filters":[{"columnName":"status","condition":"eq","value":"active"}]}');
     assert.equal(r.code, 0, r.out);
@@ -1593,14 +1352,12 @@ try {
     assert.equal(rows.length, 2, "filter kept only the 2 active rows: " + JSON.stringify(rows));
     assert.ok(rows.every((x: any) => x.status === "active"), "filtered rows are all active");
 
-    // --sort proves the colon-bearing sortBy value is URL-encoded correctly
     rmSync(dtRoot, { recursive: true, force: true });
     r = await cli("data-tables", "Smoke DT", "--sort", "total:desc");
     assert.equal(r.code, 0, r.out);
     rows = JSON.parse(read(readdirSync(dtRoot).map((d) => path.join(dtRoot, d)).find((p) => existsSync(path.join(p, "rows.json")))!, "rows.json"));
     assert.deepEqual(rows.map((x: any) => x.total), [30, 20, 10], "sort total:desc ordered rows server-side: " + r.out);
 
-    // a key WITHOUT the data-table read scopes is refused by n8n (403)
     const noScopeKeyRes = await fetch(`${HOST}/rest/api-keys`, {
       method: "POST",
       headers: { "content-type": "application/json", cookie: COOKIE },
@@ -1610,7 +1367,6 @@ try {
     const forbidden = await fetch(`${HOST}/api/v1/data-tables`, { headers: { "X-N8N-API-KEY": noScopeKey, accept: "application/json" } });
     assert.equal(forbidden.status, 403, "a key lacking dataTable:* read scopes must 403");
 
-    // clean removes the whole dir (offline)
     r = await cli("data-tables", "clean");
     assert.equal(r.code, 0, r.out);
     assert.ok(!existsSync(dtRoot), "clean removed the data-tables dir: " + r.out);
@@ -1672,8 +1428,6 @@ try {
     await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", () => r()));
     const PROXY = `http://127.0.0.1:${(proxy.address() as import("node:net").AddressInfo).port}`;
     const upDir = path.join(TMP, "upstream");
-    // No credentials anywhere: not in the env, not in a file. The proxy has
-    // them, which is the entire premise.
     const upEnv = { ...process.env } as NodeJS.ProcessEnv;
     delete upEnv.N8N_HOST;
     delete upEnv.N8N_API_KEY;
@@ -1689,7 +1443,6 @@ try {
     };
 
     try {
-      // --- init, non-interactively, with nothing to paste
       const initRun = await execFile(process.execPath, [CLI, "init", upDir, "--host", PROXY, "--auth", "upstream"], { env: upEnv, encoding: "utf8", cwd: TMP });
       const initOut = initRun.stdout + initRun.stderr;
       assert.equal(read(upDir, ".env"), `N8N_HOST=${PROXY}\nN8N_DECANTER_AUTH=upstream\n`, "no credential lines: " + initOut);
@@ -1697,20 +1450,12 @@ try {
       assert.match(initOut, /MCP connection verified/, "MCP half verified through the proxy: " + initOut);
       assert.match(initOut, /REST API reachable through the upstream auth proxy/, "REST half verified through the proxy: " + initOut);
 
-      // --- both backends, against the real instance, through the proxy.
-      //
-      // Its OWN workflow, not the suite's `wfId`: by this point that one's only
-      // Code node is TS-managed (`ümläut-nödé.ts`), and pull deliberately never
-      // writes a `.ts` source — so a fresh sync dir gets a correctly EMPTY
-      // `code/`. A step 35 steps deep must not inherit that.
       const upWf = await api("POST", "/api/v1/workflows", { ...seedWorkflow(), name: "Smoke Upstream" });
       await enableMcpAccess(upWf.id);
       writeFileSync(path.join(upDir, "decanter.config.json"),
         JSON.stringify({ root: "./workflows", workflows: [upWf.id], commitOnPush: false, commitOnPull: false }, null, 2));
       let r = await upCli("pull", upWf.id);
       assert.equal(r.code, 0, "pull over MCP with no Authorization header: " + r.out);
-      // The workflow FOLDER, not merely the first entry: init scaffolds a
-      // `workflows/.gitkeep` alongside it, which sorts first.
       const upRoot = path.join(upDir, "workflows");
       const slug = readdirSync(upRoot, { withFileTypes: true }).find((e) => e.isDirectory() && existsSync(path.join(upRoot, e.name, "code")))?.name;
       assert.ok(slug, `pull landed a workflow folder, got ${readdirSync(upRoot).join(", ")}`);
@@ -1718,9 +1463,6 @@ try {
       const srcName = readdirSync(pulled).find((f) => f.endsWith(".js"));
       assert.ok(srcName, `pull landed a code file, got ${readdirSync(pulled).join(", ")}`);
 
-      // push, then read the draft back with the AUTHORITATIVE client (direct
-      // REST, not through the proxy) — the CLI's own "pushed" line is not
-      // evidence that n8n stored anything.
       const marker = `// upstream-auth smoke ${Date.now()}`;
       writeFileSync(path.join(pulled, srcName), `${marker}\n${read(pulled, srcName)}`);
       r = await upCli("push", upWf.id);
@@ -1731,18 +1473,12 @@ try {
       r = await upCli("executions", upWf.id, "--limit=1");
       assert.equal(r.code, 0, "REST verb with no X-N8N-API-KEY header, and no key to set: " + r.out);
 
-      // --- the wire, which is what the mode actually is
       assert.ok(seen.length >= 4, `the proxy saw the traffic (${seen.length} requests)`);
       const leaked = seen.filter((s) => s.auth !== undefined || s.key !== undefined);
       assert.deepEqual(leaked, [], "decanter must send NO credential header on any request");
       assert.ok(seen.some((s) => s.path.startsWith("/mcp-server/http")), "MCP went through the proxy");
       assert.ok(seen.some((s) => s.path.startsWith("/api/v1/executions")), "REST went through the proxy");
 
-      // --- why a placeholder cannot work, proven against real n8n rather than
-      // quoted from a field note. The client sends the REAL key, so the proxy
-      // forwards `KEY, KEY`: the only thing wrong with that request is that
-      // the header arrived twice. A fake key here would 401 for being fake and
-      // would prove nothing.
       const doubled = await fetch(`${PROXY}/api/v1/workflows?limit=1`, { headers: { "X-N8N-API-KEY": KEY, accept: "application/json" } });
       assert.equal(doubled.status, 401, "real n8n must reject a doubled API key — this is what rules out a placeholder");
       const single = await fetch(`${PROXY}/api/v1/workflows?limit=1`, { headers: { accept: "application/json" } });

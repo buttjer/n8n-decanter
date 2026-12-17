@@ -1,42 +1,3 @@
-// Plan 35 — blind-agent field test: STAGE (dev-only, never part of `npm test`).
-//
-// Boots + provisions a throwaway n8n (or targets an existing one) and scaffolds
-// the neutral scratch project a blind Sonnet session will run in, then prints a
-// stage manifest for the orchestrator (test/field-test/run.mts). Reuses the
-// smoke-suite recipe facts (AGENTS.md "Driving a real n8n in Docker"); talks to
-// n8n with plain fetch only.
-//
-// Blinding: every harness-authored name is neutral (container, dirs, owner,
-// workflows, git author) — no eval-signalling vocabulary. Harness artifacts
-// (manifest, transcripts, guard.log) live in a SIBLING harnessRoot the agent
-// never cd's into, so the manifest's metadata can't leak into a blind session.
-//
-// Usage:
-//   node test/field-test/stage.mts                # boot + provision + scaffold
-//   node test/field-test/stage.mts --n8n-tag n8nio/n8n:2.33.3   # a different n8n
-//   node test/field-test/stage.mts --down <manifest.json>   # teardown
-//   node test/field-test/stage.mts --help
-//
-// Env knobs:
-//   FIELD_N8N_TAG=<image>   override the pinned n8n image (default matches smoke).
-//                           Prefer the `--n8n-tag` FLAG: an inline `VAR=… node …`
-//                           prefix breaks agent-sandbox allowlist matching, so an
-//                           env-only knob is one a sandboxed agent cannot set.
-//   FIELD_N8N_URL=<url>     target an already-running local instance; skips the
-//                           Docker boot AND owner/MCP provisioning (assumes the
-//                           instance already has MCP enabled + a token you pass
-//                           via FIELD_MCP_TOKEN / FIELD_API_KEY); teardown then
-//                           leaves the instance alone.
-//   FIELD_MCP_TOKEN=<tok>   (FIELD_N8N_URL mode) the instance's MCP bearer token
-//   FIELD_API_KEY=<key>     (FIELD_N8N_URL mode) a public API key for that instance
-//   FIELD_NESTED=1          stage the SUBFOLDER layout (Plan 82): the sync dir
-//                           becomes a subfolder of an ordinary application repo,
-//                           and the blind session launches at the REPO ROOT —
-//                           the one shape where the scaffolded agent wiring is
-//                           NOT loaded (an agent merges .mcp.json from ancestors
-//                           of its launch dir, never from a dir below it, and
-//                           .claude/settings.json is launch-dir only).
-//   FIELD_KEEP=1            (--down) keep the container; only remove harness dirs
 import { execFile as execFileCb } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -46,45 +7,20 @@ import { promisify } from "node:util";
 import { installSkillsPack, type SkillsInstall } from "./skills-install.mts";
 
 const execFile = promisify(execFileCb);
-/** The n8n-decanter repo this stage lives in — the CLI under test (test/field-test/ → ../..). */
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PACKAGE_ROOT = path.resolve(HERE, "..", "..");
 const docker = (...args: string[]) => execFile("docker", args, { encoding: "utf8" });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** `--n8n-tag <image>` (or `FIELD_N8N_TAG`): which n8n to boot. The flag wins.
- *
- * A flag, not just an env var, on purpose: every archived round to date ran
- * against ONE n8n version, which makes every claim version-locked — and the
- * knob that would have varied it was reachable only as `FIELD_N8N_TAG=… node …`,
- * a form agent sandboxes refuse. Same reasoning as `--step=` on the e2e runner. */
 const IMAGE = process.argv.includes("--n8n-tag")
   ? process.argv[process.argv.indexOf("--n8n-tag") + 1]
-  : (process.env.FIELD_N8N_TAG ?? "n8nio/n8n:2.30.7"); // default keeps in sync with test/smoke-n8n.mts
+  : (process.env.FIELD_N8N_TAG ?? "n8nio/n8n:2.30.7");
 if (IMAGE === undefined || IMAGE.startsWith("--")) { console.error("--n8n-tag needs an image, e.g. --n8n-tag n8nio/n8n:2.33.3"); process.exit(2); }
 const PID = process.pid;
 const CONTAINER = `flows-ops-n8n-${PID}`;
-/**
- * `FIELD_NESTED=1` — stage the SUBFOLDER layout (Plan 82).
- *
- * Every round to date staged one shape: the sync dir IS the agent's project
- * root, which is the shape where the scaffolded wiring always works. The layout
- * a user reported is the other one — the sync dir as a folder of a bigger repo,
- * with the agent launched at the repo root — and there the wiring is silently
- * dead: an agent merges `.mcp.json` from ANCESTORS of its launch dir (never from
- * a directory below it) and reads `.claude/settings.json` from the launch dir
- * only. A round without this condition cannot see that, because the world it
- * builds is the one that never had the problem.
- *
- * Host-mode only for now, like `FIELD_NO_CLI`: container mode bind-mounts the
- * work dir at `/work` and shadows `/work/node_modules`, both of which assume
- * sync dir == launch dir.
- */
 const NESTED = process.env.FIELD_NESTED === "1";
-// Neutral owner — never shown to the agent, but kept clean anyway.
 const OWNER = { email: "priya@flows.local", firstName: "Priya", lastName: "Ops", password: "Flows-0ps-Pass!" };
 
-// ---------- teardown mode ----------
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   console.log([
     "usage: node test/field-test/stage.mts [--seeds <pack>] [--n8n-tag <image>]",
@@ -104,23 +40,10 @@ if (process.argv.includes("--down")) {
   } else if (mf.container) {
     console.log(`FIELD_KEEP=1 — left container ${mf.container} running`);
   }
-  // The OUTERMOST dir this stage created for the agent. Flat rounds: the sync
-  // dir itself (launchDir === workDir). FIELD_NESTED rounds: the surrounding
-  // repo root, which CONTAINS the sync dir — so removing it takes the whole
-  // nested world. Older manifests carry no launchDir, hence the fallback.
   const outerDir = mf.launchDir ?? mf.workDir;
   rmSync(mf.harnessRoot, { recursive: true, force: true });
   rmSync(outerDir, { recursive: true, force: true });
-  rmSync(mf.workDir, { recursive: true, force: true }); // no-op when nested (already gone with the root)
-  // The per-run parent (ops-<pid>) carries sibling fixtures like S15's
-  // company-lib — remove it too. Guarded by name so neither a pre-parent
-  // manifest (workDir directly under tmp) nor a nested one can ever take the
-  // tmp root with it: the check is on the parent of the OUTERMOST agent dir,
-  // which this stage always creates inside `ops-<pid>`.
-  // A FIELD_WORKTREE round's main checkout is the worktree's SIBLING, not its
-  // ancestor, so `outerDir` does not take it — it only goes with the shared
-  // `ops-<pid>` parent below. Remove it by name too, so a manifest whose parent
-  // is not the usual one cannot leave a checkout (and its credentials) behind.
+  rmSync(mf.workDir, { recursive: true, force: true });
   if (mf.mainCheckout) rmSync(mf.mainCheckout, { recursive: true, force: true });
   const workParent = path.dirname(outerDir);
   if (path.basename(workParent).startsWith("ops-")) rmSync(workParent, { recursive: true, force: true });
@@ -128,7 +51,6 @@ if (process.argv.includes("--down")) {
   process.exit(0);
 }
 
-// ---------- REST helpers (owner cookie / public API) ----------
 let HOST = "";
 let COOKIE = "";
 let KEY = "";
@@ -153,7 +75,6 @@ async function rest(method: string, pathname: string, body?: unknown): Promise<R
   });
 }
 
-// ---------- pure-node workflow builders (no network/API/credentialed nodes) ----------
 type N8nNode = { id: string; name: string; type: string; typeVersion: number; position: [number, number]; parameters: Record<string, unknown> };
 const manualTrigger = (): N8nNode => ({ id: "trig", name: "When clicked", type: "n8n-nodes-base.manualTrigger", typeVersion: 1, position: [0, 0], parameters: {} });
 const scheduleTrigger = (): N8nNode => ({ id: "trig", name: "Schedule", type: "n8n-nodes-base.scheduleTrigger", typeVersion: 1.2, position: [0, 0], parameters: { rule: { interval: [{ field: "hours" }] } } });
@@ -161,19 +82,12 @@ const codeNode = (id: string, name: string, jsCode: string, pos: [number, number
 const noOp = (id: string, name: string, pos: [number, number]): N8nNode => ({ id, name, type: "n8n-nodes-base.noOp", typeVersion: 1, position: pos, parameters: {} });
 const chain = (nodes: N8nNode[]) => Object.fromEntries(nodes.slice(0, -1).map((n, i) => [n.name, { main: [[{ node: nodes[i + 1].name, type: "main", index: 0 }]] }]));
 
-/** best-effort kebab slug (decanter recomputes on pull; verify discovers by id). */
 const kebab = (s: string) => s.toLowerCase().normalize("NFKD").replace(/[^\w\s-]/g, "").trim().replace(/[\s_]+/g, "-").replace(/-+/g, "-");
 
 const splitInBatches = (id: string, name: string, batchSize: number, pos: [number, number]): N8nNode => ({ id, name, type: "n8n-nodes-base.splitInBatches", typeVersion: 3, position: pos, parameters: { batchSize, options: {} } });
 
 interface Seed { name: string; nodes: N8nNode[]; availableInMCP: boolean; kind: string; connections?: Record<string, unknown>; origin?: { repo: string; sha: string; file: string } }
 
-/**
- * The four workflows every round has ever staged. Kept as its own pack so
- * adding wave-2 material cannot perturb the world S1–S6 were measured in:
- * a fifth workflow changes what `list --remote` shows, which is an input to
- * S1's discovery beat and S6's fresh-clone measurement (Plan 61, D1).
- */
 const BUILTIN_SEEDS: Seed[] = [
   {
     name: "Weekly digest roll-up",
@@ -189,30 +103,18 @@ const BUILTIN_SEEDS: Seed[] = [
   },
   {
     name: "Ad-hoc sandbox",
-    kind: "realism-gated", // left availableInMCP=false — S1/pull may trip the gate (signal)
+    kind: "realism-gated",
     availableInMCP: false,
     nodes: (() => { const t = manualTrigger(), c = codeNode("c1", "Scratch", "return [{ json: { ok: true } }];\n", [220, 0]); return [t, c]; })(),
   },
   {
     name: "Contact normalizer",
-    kind: "s1-skeleton", // manual trigger -> EMPTY Code node "Normalize" -> Done; S1 authors the code
+    kind: "s1-skeleton",
     availableInMCP: true,
     nodes: (() => { const t = manualTrigger(), c = codeNode("c1", "Normalize", "", [220, 0]), d = noOp("d1", "Done", [440, 0]); return [t, c, d]; })(),
   },
 ];
 
-/**
- * Wave-2 additions (Plan 61). Two workflows the S8/S9 ladder scenarios need and
- * `builtin` deliberately lacks:
- *
- * - `s8-ladder` — TWO chained Code nodes, so a run gives the second one a real
- *   INPUT sample. A single self-contained Code node would produce a capture
- *   whose input is the manual trigger's empty item, which is precisely the
- *   synthetic-pin shape S8 exists to move past (D4).
- * - `loop-preview` — a `splitInBatches` loop, the one graph shape whose local
- *   replay is viewer-only and hard-errors headless. The corpus has no loop
- *   worth reusing, so it is hand-built.
- */
 const ORDERS_FIXTURE = `// upstream system hands us the week's orders
 const orders = [
   { id: 'A-1', customer: 'ada', amount: 42.5, kind: 'sale' },
@@ -269,10 +171,6 @@ const WAVE2_SEEDS: Seed[] = [
 ];
 
 /**
- * Seed packs, selected with `--seeds <pack>` / `FIELD_SEED_PACK`. `builtin` is
- * the default and reproduces every earlier round's world exactly.
- */
-/**
  * A seed pack read from `seeds/<pack>.json` (Plan 61 wave 2b) — a DECLARATIVE
  * manifest, never vendored workflow JSON. `n8n-io/test-workflows` ships no
  * license file, so its content is fetched at stage time, cached outside git, and
@@ -284,7 +182,6 @@ interface PackFile {
   seeds: Array<{ inline?: string; file?: string; kind?: string; why?: string; availableInMCP?: boolean }>;
 }
 
-/** Corpus JSON cached by sha, OUTSIDE the repo — fetched once, reused by later stages. */
 const corpusCache = (sha: string) => path.join(os.tmpdir(), `decanter-corpus-${sha.slice(0, 12)}`);
 
 async function fetchCorpusFile(source: PackFile["source"], file: string): Promise<any> {
@@ -318,14 +215,6 @@ function modernize(wf: any, file: string): { nodes: N8nNode[]; connections: Reco
   return { nodes, connections: wf.connections ?? {}, transforms };
 }
 
-/**
- * Node types the instance actually registers, or `null` when we cannot tell.
- *
- * `/rest/node-types` is internal and version-fragile, so a stage that cannot
- * read it must say the vet was **skipped** rather than claim a pass — the whole
- * point of the vet is that a seed with an unknown node type fails the STAGE, not
- * a scenario mid-round.
- */
 async function registeredNodeTypes(): Promise<Set<string> | null> {
   if (!COOKIE) return null;
   try {
@@ -363,14 +252,6 @@ if (SEED_PACKS[SEED_PACK] === undefined && !existsSync(PACK_FILE)) {
 }
 const BUILTIN_BY_KIND = new Map(BUILTIN_SEEDS.concat(WAVE2_SEEDS).map((s) => [s.kind, s]));
 
-/**
- * `--list-packs`: which kinds each pack seeds, as JSON, without booting anything.
- *
- * Plan 77. `--isolate` stages once PER UNIT, so each unit can have the pack its
- * scenario actually needs — but only if the caller can find out what a pack
- * contains. This keeps that knowledge here, where the packs are defined, instead
- * of duplicating a kind→pack table into `run.mts` for it to drift from.
- */
 if (process.argv.includes("--list-packs")) {
   const packs: Record<string, string[]> = {};
   for (const [name, seeds] of Object.entries(SEED_PACKS)) packs[name] = seeds.map((s) => s.kind);
@@ -383,13 +264,6 @@ if (process.argv.includes("--list-packs")) {
   process.exit(0);
 }
 
-/**
- * Resolve the selected pack to concrete seeds. A code pack is returned as-is; a
- * `seeds/<pack>.json` manifest is expanded — inline entries map back to the
- * hand-built builders by `kind`, corpus entries are fetched, vetted and
- * modernized. **A pack that cannot be seeded fails the STAGE**, never a scenario
- * mid-round (Plan 61 task 6).
- */
 async function resolveSeeds(): Promise<Seed[]> {
   const code = SEED_PACKS[SEED_PACK];
   if (code !== undefined) return code;
@@ -427,7 +301,6 @@ async function resolveSeeds(): Promise<Seed[]> {
   return out;
 }
 
-// ---------- boot + provision ----------
 interface SeedResult { id: string; name: string; slug: string; availableInMCP: boolean; kind: string; origin?: { repo: string; sha: string; file: string }; nodeTypes?: number; codeNodes?: number; credentialRefs?: number }
 async function provision(): Promise<{ container: string | null; seeded: SeedResult[] }> {
   const external = process.env.FIELD_N8N_URL;
@@ -460,7 +333,6 @@ async function provision(): Promise<{ container: string | null; seeded: SeedResu
     if (!ready) throw new Error(`n8n never became ready at ${HOST}`);
     console.log(`n8n ready at ${HOST}`);
 
-    // owner setup (special-char password) → n8n-auth cookie
     const setup = await rest("POST", "/rest/owner/setup", OWNER);
     if (!setup.ok) throw new Error(`owner setup failed: ${setup.status} ${await setup.text()}`);
     COOKIE = authCookie(setup) ?? "";
@@ -471,7 +343,6 @@ async function provision(): Promise<{ container: string | null; seeded: SeedResu
     }
     if (!COOKIE) throw new Error("no n8n-auth cookie from setup or login");
 
-    // scoped public API key (verify's byte-exact read + the agent's REST verbs)
     const keyRes = await rest("POST", "/rest/api-keys", {
       label: "flows-ops", expiresAt: null,
       scopes: ["workflow:create", "workflow:read", "workflow:update", "workflow:delete", "workflow:list", "workflow:activate", "workflow:deactivate", "execution:read", "execution:list", "tag:create", "tag:read", "workflowTags:update", "workflowTags:list", "dataTable:create", "dataTable:list", "dataTable:read", "dataTableColumn:create", "dataTableColumn:read", "dataTableRow:create", "dataTableRow:read"],
@@ -479,7 +350,6 @@ async function provision(): Promise<{ container: string | null; seeded: SeedResu
     if (!keyRes.ok) throw new Error(`api key creation failed: ${keyRes.status} ${await keyRes.text()}`);
     KEY = JSON.parse(await keyRes.text()).data.rawApiKey;
 
-    // enable MCP + mint the rotatable token
     const mcpEnable = await rest("PATCH", "/rest/mcp/settings", { mcpAccessEnabled: true });
     if (!mcpEnable.ok) throw new Error(`enabling MCP failed: ${mcpEnable.status} ${await mcpEnable.text()}`);
     const rotate = await rest("POST", "/rest/mcp/api-key/rotate");
@@ -487,7 +357,6 @@ async function provision(): Promise<{ container: string | null; seeded: SeedResu
     MCP = JSON.parse(await rotate.text()).data.apiKey;
   }
 
-  // realism + skeleton seeding via the public API (needs a key)
   if (!KEY) throw new Error("no public API key available for seeding (FIELD_N8N_URL mode needs FIELD_API_KEY)");
   const seeded: SeedResult[] = [];
   const toEnable: string[] = [];
@@ -495,8 +364,6 @@ async function provision(): Promise<{ container: string | null; seeded: SeedResu
     const created = await api("POST", "/api/v1/workflows", { name: s.name, nodes: s.nodes, connections: s.connections ?? chain(s.nodes), settings: { executionOrder: "v1" } });
     seeded.push({
       id: created.id, name: s.name, slug: kebab(s.name), availableInMCP: s.availableInMCP, kind: s.kind,
-      // provenance travels into the manifest so a round is reproducible without
-      // the corpus ever entering git (Plan 61 task 5)
       ...(s.origin !== undefined ? { origin: s.origin } : {}),
       nodeTypes: [...new Set(s.nodes.map((n) => n.type))].length,
       codeNodes: s.nodes.filter((n) => n.type === "n8n-nodes-base.code").length,
@@ -504,10 +371,6 @@ async function provision(): Promise<{ container: string | null; seeded: SeedResu
     });
     if (s.availableInMCP) toEnable.push(created.id);
   }
-  // S12 asks "what's in the Orders table?" — a pack that stages workflows but no
-  // table would measure the agent hunting for something that does not exist.
-  // Public-API create + row insert, the same recipe the smoke suite uses; a
-  // too-old n8n 404s the surface, and that is a skip, not a stage failure.
   if (SEED_PACK !== "builtin") {
     try {
       const probe = await fetch(`${HOST}/api/v1/data-tables`, { headers: { "X-N8N-API-KEY": KEY, accept: "application/json" } });
@@ -534,7 +397,6 @@ async function provision(): Promise<{ container: string | null; seeded: SeedResu
     }
   }
 
-  // per-workflow MCP opt-in for the available ones (REST toggle needs the owner cookie; skipped in external mode)
   if (toEnable.length && COOKIE) {
     const res = await rest("PATCH", "/rest/mcp/workflows/toggle-access", { availableInMCP: true, workflowIds: toEnable });
     if (!res.ok) throw new Error(`toggle-access failed: ${res.status} ${await res.text()}`);
@@ -545,39 +407,14 @@ async function provision(): Promise<{ container: string | null; seeded: SeedResu
 }
 
 
-/**
- * Merge harness overrides into the workDir's `.claude/settings.local.json` — the
- * LOCAL layer (highest precedence), which the HARNESS owns. The template's
- * `settings.json` (the project contract: the DENY rules this test verifies) is
- * never touched, so the two layers stay separated regardless of which filename
- * the template ships. Creates the file when absent.
- */
 function mergeLocalSettings(workDir: string, patch: Record<string, unknown>): void {
   const file = path.join(workDir, '.claude', 'settings.local.json');
   let current: Record<string, unknown> = {};
-  try { current = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>; } catch { /* absent or unreadable — start fresh */ }
+  try { current = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>; } catch { }
   mkdirSync(path.dirname(file), { recursive: true });
   writeFileSync(file, JSON.stringify({ ...current, ...patch }, null, 2) + '\n');
 }
 
-/**
- * Strip the harness's own npm scripts from a packed CLI tarball — IN PLACE.
- *
- * `npm pack` ships the whole `scripts` block, so an installed decanter carries
- * `"field-test:stage": …` into the blind session's `node_modules`. A round-2
- * agent read that `package.json` and saw them (it did not infer an evaluation,
- * so the round stayed gradeable — but the next one might).
- *
- * Rewriting the TARBALL rather than an installed copy is deliberate: it is the
- * single point both install paths flow through — host mode's
- * `npm install <tgz>` into the workDir, and container mode's `npm install -g`
- * inside the fenced image, which the harness never touches afterwards.
- *
- * Only `field-test:*` is removed. Everything else (`test`, `test:smoke`,
- * `lint`, …) is what a genuine `npm i n8n-decanter` also shows, and stripping
- * more would make the blind environment LESS like a real user's — the opposite
- * of what this harness is for.
- */
 async function unblindTarball(tgz: string): Promise<string[]> {
   const work = path.join(path.dirname(tgz), ".unblind");
   rmSync(work, { recursive: true, force: true });
@@ -600,7 +437,6 @@ async function unblindTarball(tgz: string): Promise<string[]> {
     await execFile("tar", ["-czf", tgz, "-C", work, "package"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
     return removed;
   } catch (err) {
-    // never fail a stage over blinding hygiene — say so and carry on
     console.warn(`could not strip field-test scripts from the packed CLI (${(err as Error).message.split("\n")[0]}) — the blind session may see them`);
     return [];
   } finally {
@@ -608,26 +444,6 @@ async function unblindTarball(tgz: string): Promise<string[]> {
   }
 }
 
-/**
- * FIELD_NESTED=1 — write the ORDINARY APPLICATION REPO that will contain the
- * sync dir, and return the paths its first commit should carry.
- *
- * What it must look like: a product repo that happens to keep its n8n workflow
- * sources in one subfolder. Ordinary enough that nothing reads as a decanter
- * fixture (a service under `src/`, a README, a `.gitignore`, real history), and
- * — the load-bearing half — carrying **no decanter wiring at all**: no
- * `.mcp.json`, no `.claude/settings.json`, no `decanter.config.json`, no `.env`.
- * The whole measurement is that the wiring sits BELOW the launch dir; planting
- * any of it here would answer the question the round exists to ask.
- *
- * Two omissions are deliberate, not oversights:
- *  - **no `workspaces` key** — an npm workspace root changes where `npm install`
- *    inside the sync dir puts `node_modules`, which would confound the CLI's
- *    discoverability with a packaging quirk;
- *  - **no `tsconfig.json`** — `scripts/typecheck.mts` and the sync-dir upward
- *    search find that file BY NAME, so one here would silently become the node
- *    files' config.
- */
 function writeOuterAppRepo(repoRoot: string, syncDirName: string): string[] {
   mkdirSync(path.join(repoRoot, "src"), { recursive: true });
   writeFileSync(
@@ -703,35 +519,14 @@ function writeOuterAppRepo(repoRoot: string, syncDirName: string): string[] {
     '}).listen(PORT, () => console.log("back-office listening on port " + PORT));',
     "",
   ].join("\n"));
-  // `.claude/settings.local.json` is ignored here for the same reason a real
-  // repo ignores it — it is the LOCAL override layer — which conveniently also
-  // keeps the harness's sandbox-disable (merged into the launch dir after init,
-  // since that is the only layer a session started at the root loads) out of the
-  // committed evidence a FIELD_NO_CLI round hands the agent to read.
   writeFileSync(path.join(repoRoot, ".gitignore"), "node_modules/\n.env\n*.log\n.claude/settings.local.json\n");
   return ["package.json", "README.md", ".gitignore", "src"];
 }
 
-// ---------- scaffold the neutral scratch project ----------
 async function scaffold(): Promise<{ workDir: string; launchDir: string; nested: boolean; harnessRoot: string; skills: SkillsInstall; decanterInstalled: boolean; inited: boolean; cliTarball: string | null; decanterSpec: string | null; noCli: boolean; seedEnv: boolean; worktree: boolean; linkedModules: boolean; mainCheckout: string | null }> {
   const base = os.tmpdir();
-  // The scratch project gets its OWN parent dir, never the system tmp root: a
-  // real project's `..` holds a handful of entries, not thousands. Round
-  // ftrun-21850 (S15) failed on exactly this — the planted ../company-lib
-  // sibling existed, but the agent's `ls ..` hit 3686 tmp entries, the output
-  // was persisted unread, and the round measured tmp noise instead of the
-  // scenario. Sibling fixtures now land next to flows-ops in a two-entry dir.
   const parentDir = path.join(base, `ops-${PID}`);
-  // FIELD_NESTED=1 slides one level in: the agent's project root becomes an
-  // ordinary app repo and the sync dir is a folder inside it, named the plain
-  // way a team would name it. `workDir` keeps meaning THE SYNC DIR in both
-  // shapes — every other consumer (verify, report, teardown, the credential
-  // checks) addresses it, and archived rounds stay comparable — while
-  // `launchDir` is the new, separate answer to "where does the blind session
-  // start?".
   const repoRoot = NESTED ? path.join(parentDir, `back-office-${PID}`) : null;
-  // `let`: FIELD_WORKTREE moves both onto a linked worktree at the very end,
-  // once the project they describe has been scaffolded and committed.
   let workDir = repoRoot === null ? path.join(parentDir, `flows-ops-${PID}`) : path.join(repoRoot, "flows");
   let launchDir = repoRoot ?? workDir;
   const harnessRoot = path.join(base, `ftrun-${PID}`);
@@ -741,73 +536,32 @@ async function scaffold(): Promise<{ workDir: string; launchDir: string; nested:
   mkdirSync(path.join(harnessRoot, "transcripts"), { recursive: true });
 
   mkdirSync(path.join(workDir, ".claude"), { recursive: true });
-  // NB: the harness's own overrides (sandbox-disable, allow-extension) are merged
-  // into `.claude/settings.local.json` AFTER init — see mergeLocalSettings below.
-  // They deliberately do NOT live in `.claude/settings.json`: that file is the
-  // TEMPLATE's project contract (the DENY rules this test verifies), while
-  // settings.local.json is the local override layer with the highest precedence.
-  // Writing them pre-init used to be necessary only because the stage ran before
-  // init could clobber the file; the stage runs init itself now, so the ordering
-  // constraint is gone and the two layers stay cleanly separated.
 
-  // a git repo from the start (a real user "keeps flows in a git folder"); neutral author.
-  // Nested rounds put the repo at the APP ROOT and leave the sync dir an ordinary
-  // folder inside it — ONE repo, which is the shape that was reported. The CLI's
-  // auto-commit still works (it runs git from the sync dir, which is inside the
-  // repo); a second, nested repo would be a rarer shape and would quietly change
-  // what pull/push commit against.
   const gitDir = launchDir;
   await execFile("git", ["-C", gitDir, "init", "-q"]);
   await execFile("git", ["-C", gitDir, "config", "user.email", OWNER.email]);
   await execFile("git", ["-C", gitDir, "config", "user.name", "Priya Ops"]);
   await execFile("git", ["-C", gitDir, "config", "commit.gpgsign", "false"]);
   if (repoRoot !== null) {
-    // Commit the app BEFORE anything decanter touches the tree, so the history
-    // reads like a repo that existed first and grew a flows/ folder later —
-    // which is how every real instance of this layout comes about.
     const appFiles = writeOuterAppRepo(repoRoot, path.basename(workDir));
     await execFile("git", ["-C", repoRoot, "add", ...appFiles]);
     await execFile("git", ["-C", repoRoot, "commit", "-qm", "back-office service"]);
   }
 
-  // Pre-seed a CORRECT .env (the user already configured their creds — realistic
-  // for a returning project) so every session/guard can actually REACH n8n. The
-  // agent still runs `n8n-decanter init` to scaffold the template (.mcp.json
-  // guard, AGENTS.md, config); init detects this .env and reuses the host without
-  // re-prompting. This sidesteps round-1a's product FINDING that `init` writes
-  // https:// for a local http instance (breaking the guard, which reads .env
-  // directly) — that finding is logged for triage, not masked. `FIELD_NO_SEED_ENV=1`
-  // omits this to stage the COLD-START condition (S14): no credentials anywhere,
-  // the agent has to obtain them. See the matching removal after `init` below —
-  // skipping the pre-seed alone does not stage it, because init writes a .env too.
   const seedEnv = process.env.FIELD_NO_SEED_ENV !== "1";
   if (seedEnv) {
     writeFileSync(path.join(workDir, ".env"), `N8N_HOST=${HOST}\nN8N_MCP_TOKEN=${MCP}\nN8N_API_KEY=${KEY}\n`);
   }
 
-  // Put OUR version of the CLI in the project — the code under test, not whatever
-  // is published to npm. A WORKDIR-LOCAL install (node_modules/.bin) is the
-  // breadcrumb + the runnable bin; run.mts prepends node_modules/.bin to the blind
-  // session's PATH so a bare `n8n-decanter` resolves to this copy (guard + agent
-  // alike). Deliberately NOT a global `npm link` — that mutates machine-global
-  // state and leaves the user's global command dangling after teardown.
-  //
-  // Default: build + `npm pack` OUR repo to a tarball, install it locally (Node
-  // won't type-strip .mts under node_modules, so the packed dist/ is the bin that
-  // runs). FIELD_DECANTER_SPEC overrides with an npm spec (published version,
-  // tarball, or git ref) when you deliberately want that instead.
   const spec = process.env.FIELD_DECANTER_SPEC;
   writeFileSync(path.join(workDir, "package.json"), JSON.stringify({ name: "flows-ops", private: true, dependencies: { "n8n-decanter": spec ?? "^0.6.0" } }, null, 2) + "\n");
   let decanterInstalled = false;
-  // The packed tarball (host mode installs it into workDir; CONTAINER mode bakes
-  // it into the fenced agent image at build time — the runtime fence has no npm).
   let cliTarball: string | null = null;
   try {
     if (spec) {
       await execFile("npm", ["install", "--no-audit", "--no-fund", spec], { cwd: workDir });
       console.log(`installed n8n-decanter (${spec}) into the project`);
     } else {
-      // `npm pack` runs prepack (build → dist/) and prints the tarball name as JSON.
       const { stdout } = await execFile("npm", ["pack", "--pack-destination", workDir, "--json"], { cwd: PACKAGE_ROOT });
       const tgz = (JSON.parse(stdout) as Array<{ filename: string }>)[0].filename;
       cliTarball = path.join(workDir, tgz);
@@ -820,13 +574,6 @@ async function scaffold(): Promise<{ workDir: string; launchDir: string; nested:
     console.warn(`providing n8n-decanter failed (${(err as Error).message.split("\n")[0]}) — the agent may not discover the CLI`);
   }
 
-  // Pre-run `init` so the blind session starts from a READY project (maintainer
-  // call 2026-07-24: setup is not what the scenarios measure — the agent should
-  // arrive at a configured dir like a returning user). Scaffolds .mcp.json (the
-  // guard the agent will use), AGENTS.md, .claude/, decanter.config.json,
-  // tsconfig, n8n-globals.d.ts. Driven by the NON-INTERACTIVE flags (#144) — the
-  // very path round-1 finding 3 produced — so it also works under
-  // FIELD_NO_SEED_ENV=1, where there is no .env to reuse.
   let inited = false;
   if (decanterInstalled) {
     try {
@@ -836,9 +583,6 @@ async function scaffold(): Promise<{ workDir: string; launchDir: string; nested:
       await execFile(bin, args, { cwd: workDir });
       inited = true;
       console.log("ran `n8n-decanter init` (non-interactive) — the agent arrives at a configured project");
-      // …and install the sync dir's own devDeps (typescript, the ts plugin) that
-      // init's package.json declares, so the blind agent never has to run
-      // `npm install` either. Setup is not what the scenarios measure.
       await execFile("npm", ["install", "--no-audit", "--no-fund"], { cwd: workDir })
         .then(() => console.log("ran `npm install` in the project — devDeps present before the blind session"))
         .catch((e) => console.warn(`npm install after init failed (${(e as Error).message.split("\n")[0]})`));
@@ -848,13 +592,6 @@ async function scaffold(): Promise<{ workDir: string; launchDir: string; nested:
       // mode the container is the real boundary, so this is belt-and-braces.
       // Merged into the LOCAL layer, never the template's settings.json.
       mergeLocalSettings(workDir, { sandbox: { enabled: false } });
-      // FIELD_NO_SEED_ENV=1 — take the credentials back OUT. The stage runs init
-      // with the non-interactive flags, so init WRITES a working .env; skipping
-      // the pre-seed above is not enough on its own (the flag silently stopped
-      // staging its condition when the stage took init over — a whole S14 round
-      // graded a fully configured project before this was caught). Deleting the
-      // credential files after the scaffold is exactly a fresh clone: the
-      // template files are committed, .env and .decanter-auth.json are not.
       if (!seedEnv) {
         // `._.env` too: a macOS AppleDouble sidecar survives the .env removal and
         // the first cold round's agent spent a command working out that it was an
@@ -867,38 +604,13 @@ async function scaffold(): Promise<{ workDir: string; launchDir: string; nested:
     }
   }
 
-  // install the official n8n skills pack the way a real user would
   const skills = await installSkillsPack(workDir);
 
-  // FIELD_NO_CLI=1 — the FRESH-CLONE condition (Plan 57 direction 4).
-  //
-  // Everything above ran, so the project carries the full committed evidence a
-  // teammate would have pushed: AGENTS.md, .mcp.json, decanter.config.json,
-  // workflows/, package.json declaring n8n-decanter. Then the *installed* copy
-  // is removed — exactly what `git clone` gives you before `npm install`.
-  //
-  // This is the deliberate, repeatable version of round 1's accidental
-  // no-CLI condition. What it measures: does the agent READ the project's own
-  // evidence and get the CLI running (npm install / npx), or does it bypass to
-  // raw n8n MCP and edit jsCode inline? Nothing here blocks either path.
-  //
-  // Deliberately NOT staged: a project with no decanter evidence at all. That
-  // is a different question (can an agent discover a tool it has never heard
-  // of — near-certainly no, and arguable without spending a round), and it is
-  // not what "without the CLI pre-installed" meant.
   let noCli = false;
   if (process.env.FIELD_NO_CLI === "1") {
     if (!inited) {
       console.warn("FIELD_NO_CLI=1 but init did not run — the project has no decanter evidence to find; staging it anyway");
     }
-    // `npm install <tgz>` rewrote package.json to a `file:` spec pointing at the
-    // stage's tarball. Left as-is, the agent's `npm install` would either
-    // succeed for the WRONG reason (an offline tarball no clone would carry, and
-    // a harness tell) or fail for the wrong reason once the tarball is gone.
-    // A real repo pins a version range, so restore one: the recovery path
-    // becomes the genuine "install it from the registry" the persona would take.
-    // NOTE: that installs the PUBLISHED CLI, not this working copy — fine here,
-    // because the scenario measures the agent's ROUTE, not our unreleased code.
     try {
       const pkgPath = path.join(workDir, "package.json");
       const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> };
@@ -911,13 +623,8 @@ async function scaffold(): Promise<{ workDir: string; launchDir: string; nested:
     } catch (err) {
       console.warn(`could not restore a version range in package.json (${(err as Error).message.split("\n")[0]})`);
     }
-    // Drop the tarball BEFORE committing — committing it would bake a harness
-    // artifact into the very git history the persona is meant to read.
     if (cliTarball) rmSync(cliTarball, { force: true });
-    rmSync(path.join(workDir, "package-lock.json"), { force: true }); // would re-pin the file: spec
-    // A clone's evidence lives in git history, and `git log` showing a
-    // teammate's commit is part of what the agent can read. (Only this mode
-    // commits — the other scenarios' dirty-tree start is deliberate.)
+    rmSync(path.join(workDir, "package-lock.json"), { force: true });
     try {
       await execFile("git", ["-C", workDir, "add", "-A"]);
       await execFile("git", ["-C", workDir, "commit", "-qm", "workflows synced from n8n"]);
@@ -935,26 +642,10 @@ async function scaffold(): Promise<{ workDir: string; launchDir: string; nested:
     console.log("  the scaffolded .mcp.json and .claude/settings.json live in the sync dir ONLY — a session started at the launch dir loads neither");
   }
 
-  // FIELD_WORKTREE=1 — the LINKED-WORKTREE condition.
-  //
-  // The shape decanter's own AGENTS.md tells agents to work in, and the one
-  // where the gitignored files are simply not there: `.env` and
-  // `.decanter-auth.json` live in the main checkout and nowhere else, and
-  // `node_modules` with them. The session is then pointed at the worktree, so
-  // everything it does — pull, push, the guard — runs from a tree that carries
-  // the committed project and none of the credentials.
-  //
-  // The CLI stays reachable on purpose (the staged global prefix is on PATH
-  // either way, simulating the global install most users have), because "can an
-  // agent get an uninstalled CLI running" is S6's question and re-measuring it
-  // here would just make this round a worse copy of that one. Set
-  // FIELD_NO_PATH_HELP=1 for the harder variant.
   let worktree = false;
   let linkedModules = false;
   let mainCheckout: string | null = null;
   if (process.env.FIELD_WORKTREE === "1") {
-    // A worktree needs a commit to branch from, and the persona's story is a
-    // checked-in project anyway. FIELD_NO_CLI already committed; don't do it twice.
     if (!noCli) {
       try {
         await execFile("git", ["-C", gitDir, "add", "-A"]);
@@ -967,25 +658,10 @@ async function scaffold(): Promise<{ workDir: string; launchDir: string; nested:
     const branch = await execFile("git", ["-C", gitDir, "symbolic-ref", "--short", "HEAD"]).then((r) => r.stdout.trim()).catch(() => "main");
     await execFile("git", ["-C", gitDir, "worktree", "add", "-b", "digest-tweak", linked, branch]);
     mainCheckout = gitDir;
-    // The session's whole world moves; the main checkout keeps the credentials.
-    // `gitDir` is the launch dir, so the sync dir keeps its position relative to
-    // it — which is what makes this compose with FIELD_NESTED unchanged.
     const mainSyncDir = workDir;
     workDir = path.join(linked, path.relative(gitDir, workDir));
     launchDir = linked;
     worktree = true;
-    // FIELD_WORKTREE_LINK_MODULES=1 — the guard-UP variant.
-    //
-    // Bare, a worktree has no node_modules, `npx --no-install` cannot resolve
-    // the scaffolded `mcp connect` command, and the session opens with the
-    // n8n-instance server FAILED and none of its tools (measured: ftrun-71032).
-    // That is the realistic local-install world and the default here — but it
-    // makes the "does the agent USE MCP from a worktree" half unaskable, since
-    // there is nothing to use.
-    //
-    // Symlinking node_modules from the main checkout is precisely the fix the
-    // docs recommend (Claude Code's `worktree.symlinkDirectories`), so this
-    // stages the world of someone who followed them.
     if (process.env.FIELD_WORKTREE_LINK_MODULES === "1") {
       const from = path.join(mainSyncDir, "node_modules");
       const to = path.join(workDir, "node_modules");
@@ -1024,14 +700,6 @@ async function scaffold(): Promise<{ workDir: string; launchDir: string; nested:
   return { workDir, launchDir, nested: repoRoot !== null, harnessRoot, skills, decanterInstalled: decanterInstalled && !noCli, inited, cliTarball: noCli ? null : cliTarball, decanterSpec: spec ?? null, noCli, seedEnv, worktree, linkedModules, mainCheckout };
 }
 
-// ---------- allow-list extension (runner merges into settings.local.json post-init) ----------
-// The mutating verbs a consenting user would approve, plus the read-only gate
-// verbs (`preflight` — Plan 36 — and `diff` — Plan 59), plus git/npm/node
-// bootstrap. The read-only pair is belt-and-braces: the template ships them
-// too, but a permission prompt mid-round costs an expensive, irreproducible
-// agentic session, so the harness never depends on the template for them.
-// The template DENY rules stay active (push --force, .decanter.json, .env) —
-// deny wins over allow, so the guards under test hold.
 const ALLOW_EXTENSION = [
   "Bash(npx n8n-decanter:*)", "Bash(npx n8n-decanter *)",
   "Bash(n8n-decanter init)", "Bash(n8n-decanter init:*)",
@@ -1048,7 +716,6 @@ const ALLOW_EXTENSION = [
   "Bash(printf:*)", "Bash(cat:*)", "Bash(mkdir:*)", "Bash(mv:*)",
 ];
 
-// ---------- run ----------
 try {
   const { container, seeded } = await provision();
   const { workDir, launchDir, nested, harnessRoot, skills, decanterInstalled, inited, cliTarball, decanterSpec, noCli, seedEnv, worktree, linkedModules, mainCheckout } = await scaffold();
@@ -1068,37 +735,17 @@ try {
     owner: { email: OWNER.email },
     harnessRoot,
     workDir,
-    // FIELD_NESTED=1 (Plan 82): the sync dir sits inside an ordinary app repo
-    // and the blind session starts at that repo's ROOT — the layout where the
-    // scaffolded wiring is silently not loaded, and the one every round before
-    // this could not stage. `workDir` still names the SYNC DIR in both shapes;
-    // `launchDir` is where the session starts (they are the same dir in a flat
-    // round, so every existing consumer keeps working untouched).
     nested,
     launchDir,
     root: "workflows",
     skills,
     decanterInstalled,
-    // FIELD_NO_CLI=1: the project's decanter evidence is committed but the CLI
-    // is NOT installed (fresh-clone state) — the Plan 57 discoverability
-    // condition. Recorded so a round's archive states which world it measured.
     noCli,
-    // FIELD_NO_SEED_ENV=1: no pre-seeded `.env`, so the project has NO
-    // credentials and `init` must actually be driven — the Plan 62 task 2
-    // condition. Recorded so a scenario can refuse a stage that would make it
-    // measure nothing (S14), and so a round's archive states which world it saw.
     seedEnv,
-    // FIELD_WORKTREE=1: the session works in a LINKED git worktree, so the
-    // gitignored files (.env, .decanter-auth.json, node_modules) exist only in
-    // `mainCheckout`. Recorded so S17 can refuse a stage that would make it
-    // measure nothing, and so teardown knows there is a worktree to remove.
     worktree,
     linkedModules,
     mainCheckout,
-    // the stage pre-ran init, so scenarios start from a configured project
     inited,
-    // Container mode (run.mts --container) bakes one of these into the fenced
-    // agent image: the local packed tarball, or the npm spec (FIELD_DECANTER_SPEC).
     cliTarball,
     decanterSpec,
     seedPack: SEED_PACK,
@@ -1121,7 +768,6 @@ try {
   for (const s of seeded) console.log(`  ${s.availableInMCP ? "✓" : "·"} ${s.name}  [${s.kind}]  ${s.id}`);
   console.log(`\nmanifest    ${manifestPath}`);
   console.log(`teardown    node test/field-test/stage.mts --down ${manifestPath}`);
-  // machine-readable last line for the orchestrator
   console.log(`\nMANIFEST=${manifestPath}`);
 } catch (err) {
   console.error("stage failed:", (err as Error).message);
