@@ -1,12 +1,3 @@
-// The linked-worktree credential fallback: every credential file decanter
-// needs is gitignored, so a fresh worktree has none and every credentialed
-// verb — `mcp connect` included — dies before it can say why. `credentialFile`
-// reads the main checkout's copy instead, and for the OAuth auth file that is
-// the only correct shape (one rotating single-use token, one writer).
-//
-// `mainCheckoutTwin` is pure filesystem, so most of this builds the layouts by
-// hand — but one case drives a REAL `git worktree add`, because a hand-built
-// fixture can only prove the resolver matches my idea of the layout.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -18,14 +9,12 @@ import { credentialFile, mainCheckoutTwin } from "../../lib/git.mts";
 const TMP = mkdtempSync(path.join(os.tmpdir(), "decanter-worktree-"));
 after(() => rmSync(TMP, { recursive: true, force: true }));
 
-/** A dir under TMP, created. */
 function dir(...segments: string[]): string {
   const d = path.join(TMP, ...segments);
   mkdirSync(d, { recursive: true });
   return d;
 }
 
-/** A real git repo with one commit, so `git worktree add` has a HEAD to branch. */
 function realRepo(name: string): string {
   const repo = dir(name);
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
@@ -67,7 +56,6 @@ describe("mainCheckoutTwin", () => {
 
     assert.equal(mainCheckoutTwin(wt), repo);
     assert.equal(mainCheckoutTwin(path.join(wt, "flows")), path.join(repo, "flows"));
-    // The main checkout itself has no twin.
     assert.equal(mainCheckoutTwin(path.join(repo, "flows")), null);
   });
 });
@@ -82,7 +70,6 @@ describe("credentialFile", () => {
     writeFileSync(path.join(repo, "flows", NAME), "N8N_HOST=http://main\n");
     writeFileSync(path.join(wt, "flows", NAME), "N8N_HOST=http://staging\n");
 
-    // A worktree deliberately pointed at another instance keeps its own.
     assert.equal(credentialFile(path.join(wt, "flows"), NAME), path.join(wt, "flows", NAME));
   });
 
@@ -96,7 +83,6 @@ describe("credentialFile", () => {
   });
 
   it("returns the local path when neither side has the file", () => {
-    // So the resulting "not set" error still names the file the user creates.
     const repo = realRepo("neither");
     const wt = path.join(TMP, "neither-wt");
     execFileSync("git", ["worktree", "add", "-b", "probe4", wt, "main"], { cwd: repo, stdio: "ignore" });

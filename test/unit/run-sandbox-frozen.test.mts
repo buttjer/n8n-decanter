@@ -1,21 +1,3 @@
-// Plan 31 Task 8 — the sandbox freezes every shared object the body can reach
-// before the body's first statement. The end review of Tasks 1–7 found a
-// verified escape: the scrub left the built-in prototypes writable, and Node's
-// own warning code reads `process.noDeprecation` (and three siblings) through
-// `Object.prototype` while holding the real `process`. A getter planted there
-// is called with `this === process`. These tests pin the freeze that closes
-// that whole class: a shared object Node's internals also touch.
-//
-// Every test drives the real CLI as a subprocess (never imports lib/): the
-// boundary is a property of the process the user runs. Probe outcomes are
-// returned from the body as data, and every refusal asserts the specific
-// failure (a TypeError, `Object.isFrozen`), never just "it threw".
-//
-// Every refusal has an `--unsafe` twin that asserts the same write SUCCEEDS
-// there: without it, a probe that is "refused" because the probe is broken
-// would read the same as one refused by the freeze. `--unsafe` runs in the
-// CLI's own realm, so each twin uses a unique non-enumerable key where it can
-// and removes every patch in the same synchronous step that made it.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -36,11 +18,9 @@ interface Res {
   stderr: string;
 }
 
-/** Run the CLI; never throws on a non-zero exit. */
 async function cli(args: string[], opts: { cwd?: string } = {}): Promise<Res> {
   const env: Record<string, string | undefined> = { ...process.env };
   delete env.N8N_DECANTER_DIR;
-  // colour must not depend on the caller's shell, or byte-identity holds by luck
   delete env.FORCE_COLOR;
   delete env.NO_COLOR;
   delete env.NODE_DISABLE_COLORS;
@@ -53,7 +33,6 @@ async function cli(args: string[], opts: { cwd?: string } = {}): Promise<Res> {
   }
 }
 
-/** Write a file under TMP (creating directories) and return its absolute path. */
 function put(rel: string, content: string): string {
   const file = path.join(TMP, rel);
   mkdirSync(path.dirname(file), { recursive: true });
@@ -61,14 +40,12 @@ function put(rel: string, content: string): string {
   return file;
 }
 
-/** The JSON `node run` prints after its `returned N item(s):` line. */
 function printed(r: Res): unknown {
   const m = /returned \d+ items?:[^\n]*\n/.exec(r.stdout);
   assert.ok(m, `no "returned … item(s):" line (exit ${r.code}):\n${r.stdout}\n${r.stderr}`);
   return JSON.parse(r.stdout.slice(m.index + m[0].length));
 }
 
-/** The `json` of the single item a probe body returns. */
 function probeResult<T>(r: Res): T {
   assert.equal(r.code, 0, `probe run failed:\n${r.stdout}\n${r.stderr}`);
   const out = printed(r) as Array<{ json: T }>;
@@ -76,7 +53,6 @@ function probeResult<T>(r: Res): T {
   return out[0].json;
 }
 
-/** Run one body sandboxed and under --unsafe, in parallel. */
 async function both(rel: string, body: string, extra: string[] = []): Promise<[Res, Res]> {
   const file = put(rel, body);
   return Promise.all([cli(["node", "run", file, ...extra]), cli(["node", "run", file, ...extra, "--unsafe"])]);
@@ -89,9 +65,6 @@ interface Outcome {
   msg?: string;
 }
 
-// `probe(k, f)` runs f() and records its value (JSON-safe) or the error's name
-// and message. The body is sloppy code, so a strict probe wraps its own
-// function in "use strict".
 const PROBE_PRELUDE = `
 const r = {};
 const probe = (k, f) => {
@@ -105,9 +78,6 @@ function assertTypeError(o: Outcome | undefined, label: string): void {
   assert.equal(o.ok, false, `must be refused — ${label}: ${JSON.stringify(o)}`);
   assert.equal(o.name, "TypeError", `must be a TypeError — ${label}: ${JSON.stringify(o)}`);
 }
-
-// ---------------------------------------------------------------------------
-// 1. The reported vector, in the shape it was found.
 
 const VECTOR_BODY = `
 ${PROBE_PRELUDE}
@@ -165,45 +135,8 @@ describe("node run frozen: the Object.prototype deprecation-getter escape", () =
   });
 });
 
-// ---------------------------------------------------------------------------
-// 2. The class, as a walk.
-
-// BFS over the reachable set as contract point 1 defines it: globalThis and
-// every global, the injected `$…` values, Luxon, jmespath and the injected
-// console (b), the prototypes no global name leads to (c), and the instances
-// that carry such prototypes, created here and walked as data (d). It is
-// strictly BROADER than the freeze's own walk in one way: on built-ins it calls
-// every getter along the whole prototype chain with the reached object as the
-// receiver, so a freeze that misses a prototype only a getter leads to
-// (`crypto.subtle`, a stream's reader) fails here.
-//
-// Injected values and Luxon are walked in a second phase that calls no getter
-// at all. Luxon's getters cache onto whatever `this` is — `fastNumbers` called
-// on Locale.prototype would write there — and `$node`, `$vars` and `$secrets`
-// are Proxies that throw on any string-key read. Descriptor reads never reach
-// those traps, because the Proxies' targets are empty.
-//
-// Reported, when not frozen: every object reached through a [[Prototype]]
-// link or a `.prototype` property, every namespace object (a global whose
-// prototype is Object.prototype and that carries its own Symbol.toStringTag —
-// JSON, Math, Reflect, Intl, Atomics, WebAssembly, Temporal), and every
-// function reached through a SHARED object: a global, a prototype, a
-// `.prototype`, a namespace, or an accessor or getter result of one. Under an
-// instance root, its per-instance state is per-run data — a stream
-// controller's pull algorithm, a reader's close resolvers — so only the
-// prototypes found there are reported: no other run shares those functions,
-// so freezing them would protect nothing. Data objects (fixture items,
-// `$json`, instances) are walked, never reported. Every extension returns a counter, so a walk whose root silently
-// broke reads as broken rather than as clean.
-// Paths that have no constructor name to match (the Intl segment prototypes,
-// the Iterator.from wrapper, the Node error-code class levels): checked by the
-// label the walk gave them.
 const WALK_LABELS = [
   "Intl.Segments<proto>", "Intl.SegmentIterator<proto>", "Iterator.from wrapper<proto>", "Buffer.alloc(-1) error<proto>", "GeneratorFunction.prototype", "IteratorHelper<proto>",
-  // follow-up F2 (operator decision 2026-11-06): one prototype per Node error
-  // code, and two internal iterators, none of them named by any global. The
-  // error levels are all called TypeError/RangeError, so only a label tells
-  // them from TypeError.prototype.
   "Buffer.from(5) error<proto>", "unknown encoding error<proto>", 'setTimeout("x") error<proto>', 'TextDecoder("nope") error<proto>',
   "URLSearchParams iterator<proto>", "ReadableStream async iterator<proto>",
 ];
@@ -414,13 +347,11 @@ const PROTOS_FLOOR = 135;
 const GETTERS_FLOOR = 900;
 const FUNCTIONS_FLOOR = 800;
 
-// (d) roots: each must be built in both modes
 const WALK_ROOTS = [
   "ArrayIterator", "StringIterator", "MapIterator", "SetIterator", "RegExpStringIterator", "IteratorHelper",
   "setTimeout()", "setImmediate()", "performance.mark()", "performance.measure()", "AbortController", "Buffer.alloc(-1) error",
   "TextEncoderStream", "ReadableStream", "WritableStream", "ReadableStreamDefaultReader", "WritableStreamDefaultWriter",
   "CryptoKey", "Intl.Segments", "Intl.SegmentIterator", "Iterator.from wrapper", "Luxon IANAZone", "Luxon Invalid",
-  // follow-up F2
   "Buffer.from(5) error", "unknown encoding error", 'setTimeout("x") error', 'TextDecoder("nope") error',
   "URLSearchParams iterator", "ReadableStream async iterator", "Luxon FixedOffsetZone", "Luxon PolyDateFormatter",
   "Luxon PolyNumberFormatter", "Luxon PolyRelFormatter",
@@ -448,13 +379,11 @@ interface WalkResult {
   unfrozenProtoNames: string[];
 }
 
-/** The walk's own health, the same in both modes: every extension really ran. */
 function assertWalkRan(w: WalkResult, mode: string): void {
   assert.deepEqual(w.rootFailures, [], `${mode}: walk roots that could not be built`);
   assert.deepEqual(WALK_ROOTS.filter((k) => w.roots[k] !== true), [], `${mode}: walk roots not reached`);
   const missing = WALK_PROTO_NAMES.filter((n) => !w.protoNames.includes(n));
   assert.deepEqual(missing, [], `${mode}: prototypes the walk never reached (reached: ${w.protoNames.join(", ")})`);
-  // a walk that visited nothing would also find nothing — make "off" readable
   assert.ok(w.visited > VISITED_FLOOR, `${mode}: the walk must actually walk (visited ${w.visited})`);
   assert.ok(w.protos > PROTOS_FLOOR, `${mode}: the walk must check prototypes (checked ${w.protos})`);
   assert.ok(w.gettersTaken > GETTERS_FLOOR, `${mode}: the walk must call getters on built-ins (took ${w.gettersTaken})`);
@@ -486,12 +415,6 @@ describe("node run frozen: every shared object the body can reach is frozen", ()
   });
 });
 
-// ---------------------------------------------------------------------------
-// 3. Write attempts against representative shared objects.
-
-// Each target is an expression the body evaluates. The three instance-only
-// ones (EventTarget, Timeout, the array iterator) have no global name in the
-// sandbox, so they are reached the way an attacker would: through an instance.
 const TARGETS: Array<[string, string]> = [
   ["Object.prototype", "Object.prototype"],
   ["Function.prototype", "Function.prototype"],
@@ -510,12 +433,9 @@ const TARGETS: Array<[string, string]> = [
   ["Timeout.prototype", "(() => { const t = setTimeout(Math.max, 0); clearTimeout(t); return Object.getPrototypeOf(t); })()"],
   ["ArrayIterator.prototype", "Object.getPrototypeOf([][Symbol.iterator]())"],
   ["DateTime.prototype", "DateTime.prototype"],
-  // follow-up F2: a Node error-code class level, reached through a thrown error
   ["ERR_INVALID_ARG_TYPE error prototype", "(() => { try { Buffer.from(5); } catch (e) { return Object.getPrototypeOf(e); } return null; })()"],
 ];
 
-// The key is unique and removed in the same synchronous step that added it, so
-// the --unsafe twin leaves the CLI's realm as it found it.
 const WRITE_BODY = `
 const KEY = "__decanterFrozenProbe";
 const res = {};
@@ -586,12 +506,6 @@ describe("node run frozen: writes to shared objects are refused", () => {
   }
 });
 
-// ---------------------------------------------------------------------------
-// 4. Stack-trace hooks and limits on Error itself.
-
-// Assigning the hook straight onto Error is how most stack-trace tricks start;
-// the sibling tests in run-sandbox.test.mts install it by rebinding the global
-// instead, which still works and must still see no runner frame.
 const STACK_BODY = `
 ${PROBE_PRELUDE}
 const origLimit = Error.stackTraceLimit;
@@ -652,10 +566,6 @@ describe("node run frozen: Error.prepareStackTrace and Error.stackTraceLimit", (
     assert.equal(unsafe.strict["strict limit"]?.ok, true);
   });
 });
-
-// ---------------------------------------------------------------------------
-// 5. Override names: a plain freeze would break these, so they must stay
-//    assignable on instances (contract point 2).
 
 // Node's own warning code assigns `warning.name`, the text stream codecs
 // assign `constructor`, and every Error subclass assigns `this.name`. A plain
@@ -744,11 +654,6 @@ const OVERRIDE_EXPECTED: Record<string, Outcome> = {
   "function name": { ok: true, v: "renamed" },
 };
 
-// The override setter must refuse the frozen object itself: otherwise
-// `Error.prototype.name = …` would rename every error the runner formats. An
-// accessor cannot tell the caller's mode, so the refusal is a TypeError in
-// sloppy code as well (contract point 2). The restores only matter under
-// --unsafe; sandboxed they throw the same TypeError, so they are guarded.
 const PROTO_NAME_BODY = `
 ${PROBE_PRELUDE}
 const restore = () => { try { Error.prototype.name = "Error"; } catch {} };
@@ -793,11 +698,6 @@ describe("node run frozen: override names stay assignable on instances", () => {
   });
 });
 
-// The override accessors run inside Node's own code (the warning path) and the
-// runner's. `globalThis` stays writable, so a setter that looked up `Object` or
-// `Reflect` at call time would call whatever the body put there. The body
-// rebinds both to recorders and runs what goes through the setters; nothing may
-// reach a recorder, and the results must equal a control run after the restore.
 const RECORDER_BODY = `
 const RealObject = Object;
 const RealReflect = Reflect;
@@ -854,16 +754,6 @@ describe("node run frozen: the override accessors use no global looked up at cal
   });
 });
 
-// ---------------------------------------------------------------------------
-// 6. Fidelity: real node code runs the same under the freeze.
-
-// Every library and built-in a Code node leans on, in one body. A freeze that
-// broke any of them (Luxon caches on its prototypes' instances, URL and Buffer
-// assign internals) shows up as a stdout difference against --unsafe.
-// Per-run data stays mutable (contract point 4): \`$json\`, the input items,
-// the static-data object and an instance built from fixture data, sloppy and
-// strict. A freeze that froze every visited object except globalThis would pass
-// every other test here, and break every node that annotates its items.
 const MUTATE = `
 let mut;
 try {
@@ -968,9 +858,6 @@ describe("node run frozen: node code behaves the same under the freeze", () => {
   });
 });
 
-// ---------------------------------------------------------------------------
-// 7. Inspect output: `constructor` stays a data property (follow-up F1).
-
 // \`util.inspect\` takes a value's constructor name from the \`value\` of the
 // \`constructor\` descriptor on its prototype chain; an accessor there hides it,
 // so \`console.log(new Uint8Array([1, 2]))\` printed \`TypedArray(2) [Uint8Array]
@@ -1054,7 +941,6 @@ for (const k of ${JSON.stringify(INSPECT_CASES)}) console.log("@" + k + "|", val
 return [{ json: { cases: Object.keys(values).length } }];
 `;
 
-/** Case label → the first line `console.log` printed for it. */
 function inspectLines(r: Res): Map<string, string> {
   assert.equal(r.code, 0, r.stdout + r.stderr);
   const out = new Map<string, string>();

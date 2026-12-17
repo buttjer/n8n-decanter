@@ -1,9 +1,3 @@
-// Unit tests for lib/style.mts's hand-rolled brand color (Plan 29). Everything
-// else in that module delegates straight to util.styleText; `brand` is the one
-// place we emit an SGR ourselves, so its gating and its depth ladder are the
-// parts worth pinning down. A PassThrough with `isTTY`/`hasColors` bolted on
-// stands in for a terminal — styleText validates that its `stream` really is a
-// stream, so a plain object won't do.
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
@@ -11,17 +5,10 @@ import { printBanner } from "../../lib/init.mts";
 import { makeStyle } from "../../lib/style.mts";
 import type { Log } from "../../lib/types.mts";
 
-/** The website's `--color-accent-500: oklch(0.7 0.15 60)` in sRGB — #E18528. */
 const TRUECOLOR = "\x1b[38;2;225;133;40m";
 const XTERM256 = "\x1b[38;5;172m";
 const RED = "\x1b[31m";
 
-/**
- * A stream that claims to be a terminal of the given color depth in bits, and
- * — like the real `tty.WriteStream` — reports no color at all under `NO_COLOR`.
- * `getColorDepth` is what `styleText` gates on; `hasColors` is what `brand`
- * reads for the depth ladder, so both must come from the same source of truth.
- */
 function fakeTty(bits: 24 | 8 | 4): NodeJS.WriteStream {
   const depth = (): number => (process.env.NO_COLOR ? 1 : bits);
   const s = new PassThrough() as unknown as NodeJS.WriteStream & { isTTY: boolean };
@@ -80,7 +67,7 @@ describe("printBanner (Plan 29)", () => {
     const log: Log = { info: () => {}, ok: () => {}, warn: () => {}, error: () => {} };
     try {
       stdout.isTTY = true;
-      stdout.hasColors = () => true; // truecolor-capable
+      stdout.hasColors = () => true;
       console.log = (m: string) => lines.push(m);
       printBanner(log);
     } finally {

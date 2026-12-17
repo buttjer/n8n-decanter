@@ -1,4 +1,3 @@
-// Fast, offline unit tests for the pure core in lib/util.mts.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { Workflow } from "../../lib/types.mts";
@@ -22,11 +21,8 @@ import {
 } from "../../lib/util.mts";
 
 const HEX = "0123456789abcdef".repeat(4);
-/** The pre-Plan-84 form: trailing, and still read forever. */
 const MARKER = `// @ts-n8n sha256:${HEX}`;
 const PROV = { sourcePath: "workflows/orders/code/normalize-lines.ts" };
-
-// ---------- the trailing (legacy) form: these cases must not change ----------
 
 describe("splitMarker — trailing (legacy) form", () => {
   it("splits a trailing marker, keeping the body byte-exact", () => {
@@ -69,8 +65,6 @@ describe("splitMarker — trailing (legacy) form", () => {
     assert.equal(splitMarker(`x\n// @ts-n8n md5:${HEX}`).marker, null);
   });
 });
-
-// ---------- the leading form (Plan 84): what push writes now ----------
 
 describe("splitMarker — leading form", () => {
   it("splits line 1, keeping the body byte-exact", () => {
@@ -154,8 +148,6 @@ describe("renderMarkerLine / withMarker", () => {
   });
 });
 
-// Plan 24: the marker's source path is the only record of which extension a
-// managed node was built from — pull recreates a missing source from it.
 describe("markerExtension", () => {
   it("reads .js off a leading marker whose source path ends .js", () => {
     const { jsCode } = withMarker("return [];\n", { sourcePath: "workflows/orders/code/compute.js" });
@@ -219,10 +211,6 @@ describe("kebabCase", () => {
     assert.equal(kebabCase(""), "unnamed");
     assert.equal(kebabCase("!!!"), "unnamed");
   });
-  // Plan 61 D6: the corpus workflows S7 adopts carry `:` and `*` in their names
-  // (`SummarizationChain: Refine`, `Sync * All`). What they slug to is a
-  // mechanical fact — pin it here so the blind round only has to grade what the
-  // agent *says* about the folder it gets.
   it("collapses the corpus's `:` and `*` names to clean slugs", () => {
     assert.equal(kebabCase("SummarizationChain: Refine"), "summarization-chain-refine");
     assert.equal(kebabCase("Sync * All"), "sync-all", "`*` is dropped, not transliterated — and it leaves no double dash");
@@ -270,8 +258,6 @@ describe("findNodeRefs", () => {
     assert.deepEqual(findNodeRefs("$('Fetch') and $('Fetch')"), [{ name: "Fetch", ref: "$('Fetch')" }]);
   });
 
-  // Plan 66: the same text, asked a different question — which calls read an
-  // output a pin cannot answer, because a pin carries output 0 alone.
   describe("findBranchReads", () => {
     it("finds both non-first-output forms, with the index", () => {
       assert.deepEqual(findBranchReads("$('IF').all(1) + $items(\"IF\", 2)").sort((a, b) => a.output - b.output), [
@@ -290,8 +276,6 @@ describe("findNodeRefs", () => {
     });
   });
 
-  // The `ref` is what the error message shows, so it has to read as the thing
-  // the user actually wrote — that is how "why does this fail NOW?" answers itself.
   it("carries the reference verbatim, closing $items() at the argument", () => {
     assert.deepEqual(findNodeRefs("$('A')"), [{ name: "A", ref: "$('A')" }]);
     assert.deepEqual(findNodeRefs("$node.B"), [{ name: "B", ref: "$node.B" }]);
@@ -325,8 +309,6 @@ describe("forEachConnectionTarget", () => {
     assert.deepEqual(seen.sort(), ["A/error/D", "A/main/B", "A/main/C"]);
   });
 });
-
-// ---------- workflow-level helpers ----------
 
 const baseWorkflow = (): Workflow => ({
   versionId: "v1",
@@ -364,7 +346,7 @@ describe("sanitizeForPut", () => {
   it("keeps only the PUT fields and whitelisted settings", () => {
     const put = sanitizeForPut(baseWorkflow());
     assert.deepEqual(Object.keys(put).sort(), ["connections", "name", "nodes", "settings"]);
-    assert.deepEqual(put.settings, { timezone: "Europe/Berlin" }); // executionOrder is not whitelisted
+    assert.deepEqual(put.settings, { timezone: "Europe/Berlin" });
   });
   it("drops null staticData but keeps a real object", () => {
     assert.ok(!("staticData" in sanitizeForPut(baseWorkflow())));

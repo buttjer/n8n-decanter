@@ -1,11 +1,3 @@
-// Plan 89 regression guard: the drift abort must NOT carry the "pull it, and
-// pull needs MCP access" chain. The workflow in that case is pulled AND opted
-// into MCP (push just read it over MCP), so the opt-in hint would be wrong
-// advice. test/unit/push.test.mts matches the drift message only by prefix,
-// so it would not notice an appended hint — this file pins the absence.
-//
-// Same approach as push.test.mts: a temp pulled folder plus a stubbed
-// McpClient (callTool only), no HTTP server.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -34,7 +26,6 @@ describe("push drift abort carries no MCP opt-in hint (Plan 89)", () => {
       nodes: [{ id: "n2", name: "Alpha", type: "n8n-nodes-base.code", typeVersion: 2, position: [0, 0], parameters: { jsCode: "//@file:code/alpha.js" } }],
       connections: {},
     }, null, 2));
-    // The remote moved off the last-sync hash: a UI hotfix since the pull.
     const remote: Workflow = {
       id: "wf1", name: "Test", active: false, versionId: "v1", activeVersionId: null, connections: {}, settings: {},
       nodes: [{ id: "n2", name: "Alpha", type: "n8n-nodes-base.code", parameters: { jsCode: CODE + "// UI hotfix\n" } }],

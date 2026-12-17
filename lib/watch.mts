@@ -9,31 +9,10 @@ import { style } from "./style.mts";
 import type { DecanterConfig, Log } from "./types.mts";
 import { CODE_DIR } from "./util.mts";
 
-/** Returned by watchWorkflow so tests can stop a session; the CLI never closes it. */
 export interface WatchHandle {
-  /** Stop watching: closes the fs watchers and the debounce timer. */
   close(): Promise<void>;
 }
 
-/**
- * Fast inner loop for a workflow's CODE (Plan 32: code only — structure is
- * n8n's job). `code/` saves map back to their node (via `.decanter.json`,
- * re-read each time so a mid-session rename still resolves) and push **only
- * that node** over MCP (`updateNodeParameters`, draft-only). `workflow.json`
- * is a read-only snapshot now: a save there is warned about once and never
- * pushed — the structural-conflict prompt and `workflow.remote.json` flow
- * died with the API backend.
- *
- * Every session starts with a safety snapshot commit followed by a pull, so
- * the working tree begins committed and in sync with remote — pull overwrites
- * plain .js files and workflow.json, hence the commit-first order. If the
- * snapshot fails (no git), the startup pull is skipped rather than risk
- * losing uncommitted local edits.
- *
- * No client-side reload is needed (Plan 52): n8n's own editor reflects an MCP
- * draft edit live (soft canvas re-render, skipped if the tab has unsaved
- * changes) — decanter just prints the deep link.
- */
 export async function watchWorkflow(
   mcp: McpClient,
   config: DecanterConfig,
@@ -46,8 +25,6 @@ export async function watchWorkflow(
   let dir = found;
   const { commitOnPush, commitOnPull } = config;
 
-  // --- watch start: snapshot commit, then pull (commit BEFORE pull — pull
-  // overwrites plain .js files and workflow.json with remote unconditionally)
   const snapshot = await commitWorkflowDir(dir, `decanter: watch start snapshot (${id})`, log);
   if (snapshot === "failed") {
     log.warn("no git safety net — skipping the watch-start pull; pull manually if desired");
@@ -61,7 +38,6 @@ export async function watchWorkflow(
   log.info(`editor: ${style.link(editorUrl, editorUrl)}`);
   log.info(style.dim("keep the n8n editor open — it updates live on each push"));
 
-  /** Resolve a file name inside code/ back to its node id (state re-read live). */
   const nodeIdForFile = (fileName: string): string | undefined => {
     const rel = `${CODE_DIR}/${fileName}`;
     const state = readState(dir);
@@ -116,12 +92,11 @@ export async function watchWorkflow(
       ? watch(codeDir, (_event, changed) => {
           if (!changed) return;
           const nodeId = nodeIdForFile(changed);
-          if (!nodeId) return; // not a tracked node file (.d.ts or unknown)
+          if (!nodeId) return;
           dirty.add(nodeId);
           trigger();
         })
       : undefined;
-    // workflow.json is a read-only snapshot: warn once, never push
     dirWatcher = watch(dir, (_event, changed) => {
       if (changed !== "workflow.json" || warnedSnapshotEdit) return;
       warnedSnapshotEdit = true;

@@ -1,14 +1,3 @@
-// Plan 31 Task 7: the scaffolded agent permissions pre-approve
-// `n8n-decanter node:*`, which would silently pre-approve `node run --unsafe`
-// too. Both templates must route any command carrying `--unsafe` to an ASK.
-//
-// This checks the config's SHAPE against our own small glob matcher (`*` = any
-// run of characters, anchored) — it never runs Claude Code or opencode. The
-// real Claude Code matcher (2.1.316) was probed by hand on 2026-11-03: the
-// `ask` rules beat the `node:*` allow wherever the flag sits and as
-// `"--unsafe"`, while shell-quoted forms (`--un''safe`, `--un\safe`,
-// `"--un"safe`) slip past — the residual risk the template AGENTS.md names.
-// opencode's matcher was not probed.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import path from "node:path";
@@ -18,7 +7,6 @@ import { fileURLToPath } from "node:url";
 const PROJECT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const readJson = (rel: string) => JSON.parse(readFileSync(path.join(PROJECT, rel), "utf8"));
 
-/** Glob → anchored regex: `*` matches any run of characters, everything else is literal. */
 function globToRegExp(glob: string): RegExp {
   const body = glob
     .split("*")

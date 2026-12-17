@@ -1,19 +1,12 @@
-// Generates the Open Graph card: a self-contained 1200×630 HTML element
-// (public/og.html) that renders to public/og.png via headless Chrome. Run:
-//   node scripts/make-og.mjs           # writes og.html
-//   node scripts/make-og.mjs --render  # + renders og.png with Chrome
-// The card reuses the CLI's block wordmark (same source as Header.astro),
-// expanded to crisp SVG pixels so it needs no font.
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ACCENT = "#e8892b"; // ~oklch(0.7 0.15 60), the site's accent orange
+const ACCENT = "#e8892b";
 const publicDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "public");
 
-// --- block-minifont wordmark → SVG rects (mirrors Header.astro) ---
 const LOGO_ROWS = [
   "  ▄▖     ▌        ▗",
   "▛▌▙▌▛▌  ▛▌█▌▛▘▀▌▛▌▜▘█▌▛▘",

@@ -1,7 +1,3 @@
-// Regression tests for `pull`'s per-node reporting (lib/pull.mts). Pull runs
-// its own copy of the parity/drift ladder for TS-managed nodes, and it carried
-// the same hole as the read-side ladder in lib/status.mts: an absent baseline
-// fell through every comparison into "CONFLICT".
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -44,8 +40,6 @@ describe("pullWorkflow — TS-managed node reporting", () => {
     const dir = path.join(tmp, "order-sync");
     mkdirSync(path.join(dir, "code"), { recursive: true });
     writeFileSync(path.join(dir, "code", "compute.ts"), "const a: number = 1;\nreturn [{ json: { local: a } }];\n");
-    // tracked as .ts, TS-managed on the remote — but the baseline is absent, so
-    // nothing is known about whether the remote moved.
     writeFileSync(path.join(dir, ".decanter.json"), JSON.stringify({ workflowId: "wf1", name: "Order Sync", nodes: { c: { file: "code/compute.ts", name: "Compute" } } }));
     const { log, lines } = capture();
 
@@ -55,14 +49,9 @@ describe("pullWorkflow — TS-managed node reporting", () => {
   });
 });
 
-// Plan 24: a `.js` node with a top-level import is bundled on push (line-1
-// marker whose path ends `.js`). Pull must keep that `.js` as the source —
-// never re-point it at a `.ts`, never overwrite it with the bundle — and must
-// not undo a conversion that was re-pointed but not yet pushed.
 const HELPER_JS = "export function cents(n) {\n  return Math.round(n * 100);\n}\n";
 const IMPORTING_JS = 'import { cents } from "../../shared/money";\n\nreturn [{ json: { total: cents(1.5) } }];\n';
 
-/** Tagged capture: pull's `capture()` above drops the level, these tests need it. */
 function tagged(): { log: Log; lines: string[]; warns: () => string[] } {
   const lines: string[] = [];
   const push = (tag: string) => (m: string) => lines.push(`${tag} ${m}`);
@@ -73,13 +62,6 @@ function tagged(): { log: Log; lines: string[]; warns: () => string[] } {
   };
 }
 
-/**
- * A sync dir (decanter.config.json at the root, so bundling finds it) with
- * `shared/money.js` and the Order Sync folder. `file`/`source` seed the tracked
- * node file (omit `source` to leave it absent); `placeholder` is what
- * workflow.json's `//@file:` says — it wins over the state's `file`, exactly as
- * a re-pointed conversion does.
- */
 function seed(root: string, opts: { file: string; source?: string; lastPushedHash?: string; placeholder?: string }): string {
   writeFileSync(path.join(root, "decanter.config.json"), JSON.stringify({ root: "." }));
   mkdirSync(path.join(root, "shared"), { recursive: true });
@@ -99,7 +81,6 @@ const readState = (dir: string) => JSON.parse(readFileSync(path.join(dir, ".deca
 const placeholderOf = (dir: string): string =>
   JSON.parse(readFileSync(path.join(dir, "workflow.json"), "utf8")).nodes.find((n: { id: string }) => n.id === "c").parameters.jsCode;
 
-/** What a push of the importing `.js` put on the remote: the bundle behind a `.js`-path line-1 marker. */
 async function bundledRemote(dir: string, file: string, sourcePath = "order-sync/" + file): Promise<{ jsCode: string; body: string }> {
   const { jsCode } = withMarker(await compileNode(path.join(dir, file)), { sourcePath });
   return { jsCode, body: splitMarker(jsCode).body };
@@ -154,12 +135,11 @@ describe("pullWorkflow — bundled .js nodes (Plan 24)", () => {
   it("clobber guard without a state entry: an importing .js written before the first push survives a markerless pull (Plan 63 shape)", async () => {
     const r = root();
     const dir = seed(r, { file: "code/compute.js", source: IMPORTING_JS });
-    // the agent added node c over MCP and wrote its source; nothing tracks it yet
     writeFileSync(path.join(dir, ".decanter.json"), JSON.stringify({ workflowId: "wf1", name: "Order Sync", nodes: {} }));
     const snapshot = remoteWorkflow("");
     snapshot.nodes = snapshot.nodes.filter((n) => n.id !== "c");
     writeFileSync(path.join(dir, "workflow.json"), JSON.stringify(snapshot, null, 2));
-    const remoteBody = ""; // the guard blocks jsCode in addNode, so the remote body is empty
+    const remoteBody = "";
     const { log, lines, warns } = tagged();
 
     const result = await pullWorkflow(stubMcp(remoteWorkflow(remoteBody)), r, "wf1", {}, log);
@@ -205,7 +185,6 @@ describe("pullWorkflow — bundled .js nodes (Plan 24)", () => {
   it("a .ts → .js conversion re-pointed but not pushed keeps the .js (remote marker still says .ts)", async () => {
     const r = root();
     const plain = "return [{ json: { total: 150 } }];\n";
-    // state still says .ts; the placeholder was re-pointed to the .js, the .ts deleted
     const dir = seed(r, { file: "code/compute.ts", placeholder: "code/compute.js" });
     writeFileSync(path.join(dir, "code", "compute.js"), plain);
     const { jsCode, hash } = withMarker("var a = 1;\nreturn [{ json: { a } }];\n", { sourcePath: "order-sync/code/compute.ts" });

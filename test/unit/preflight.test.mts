@@ -1,11 +1,3 @@
-// Unit tests for the `preflight` verb (lib/preflight.mts, Plan 36): the pure
-// scorer/verdict/coverage/require functions, the line renderer, and the
-// orchestrator itself driven against a stubbed McpClient + a seeded capture —
-// asserting the ladder runs, scores, and NEVER mutates.
-//
-// Plan 59: profiles are gone. Depth is the two orthogonal booleans
-// `{simulate, offline}`, so the pure seam under test is `activeStages` and the
-// orchestrator is driven by `flags`, not a preset name.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -64,14 +56,6 @@ describe("preflight coverage + require (pure)", () => {
 });
 
 describe("preflight depth flags (pure)", () => {
-  // Plan 59's whole depth model, as the table the plan specifies. `--simulate`
-  // is ADDITIVE, `--offline` SUBTRACTIVE; the static tier is unconditional and
-  // therefore not part of the spec at all.
-  //
-  // Note the BREAKING inversion against the retired profiles: the old
-  // `--offline` profile RAN the engine ({sync:false, simulate:true}); bare
-  // `--offline` now runs nothing but the static tier — the old behaviour is
-  // spelled `--offline --simulate`.
   const TABLE: ReadonlyArray<{ flags: PreflightFlags; stages: ActiveStages; label: string }> = [
     { flags: { simulate: false, offline: false }, stages: { sync: true, simulate: false }, label: "static + instance reads" },
     { flags: { simulate: true, offline: false }, stages: { sync: true, simulate: true }, label: "--simulate" },
@@ -111,9 +95,6 @@ describe("formatCheckLine", () => {
 });
 
 describe("formatCheckDetails", () => {
-  // The `check` verb's full output survives here: one indented line per
-  // violation, with embedded newlines (a multi-line tsc error) split apart so
-  // the indent holds for every line.
   it("indents each detail and splits embedded newlines", () => {
     const lines = formatCheckDetails(finding({ details: ["one", "two\nthree"] }));
     assert.deepEqual(lines, ["      one", "      two", "      three"]);
@@ -122,8 +103,6 @@ describe("formatCheckDetails", () => {
     assert.deepEqual(formatCheckDetails(finding({})), []);
   });
 });
-
-// ---------- orchestrator against stubs ----------
 
 const runData = (items: Array<Record<string, unknown>>) => [{ data: { main: [items.map((json) => ({ json }))] } }];
 
@@ -148,14 +127,11 @@ describe("runPreflight (stubbed)", () => {
     requestTimeoutMs: 30_000, dataTables: true, liveMirror: true, backupLimit: 20, host: "http://x", apiKey: "k", authMode: "credentials",
   });
 
-  /** Seed a pulled workflow folder in sync with a draft + a fresh capture. */
   function seed(root: string, jsCode = "return [{json:{x:1}}];\n"): string {
     const dir = path.join(root, "order-sync");
     mkdirSync(path.join(dir, "code"), { recursive: true });
     mkdirSync(path.join(dir, "executions"), { recursive: true });
     writeFileSync(path.join(dir, "code", "compute.js"), jsCode);
-    // lastPushedHash = the draft body, so a differing local file reads as
-    // "push-pending" (local ahead of the draft), not a manufactured conflict.
     const draftHash = sha256("return [{json:{x:1}}];\n");
     writeFileSync(path.join(dir, ".decanter.json"), JSON.stringify({ workflowId: "wf1", name: "Order Sync", nodes: { c: { file: "code/compute.js", lastPushedHash: draftHash, name: "Compute" } } }));
     writeFileSync(path.join(dir, "workflow.json"), JSON.stringify({ ...wf(), nodes: wf().nodes.map((n) => n.id === "c" ? { ...n, parameters: { jsCode: "//@file:code/compute.js" } } : n) }));
@@ -205,15 +181,10 @@ describe("runPreflight (stubbed)", () => {
     assert.equal(byId.get("simulate")?.status, "skip", "the local-engine replay is --simulate only");
     assert.equal(report.verdict, "ready");
     assert.equal(report.subject.parity, "match");
-    // The --json contract (Plan 59): `flags` replaced the `profile` string, and
-    // agents key on it.
     assert.deepEqual(report.flags, { simulate: false, offline: false });
     assert.ok(!calls.some((c) => /update_workflow|publish|restore/.test(c)), "preflight issued no writes: " + calls.join(","));
   });
 
-  // Plan 60's core contract: preflight never EXECUTES the workflow on the
-  // instance. Not a write — a run. `test_workflow` grades the draft, which
-  // before a push is not the code being shipped.
   it("never runs the workflow on the instance, in any flag combination", async () => {
     for (const offline of [false, true]) {
       for (const simulate of [false, true]) {
@@ -229,14 +200,11 @@ describe("runPreflight (stubbed)", () => {
     }
   });
 
-  // Plan 59: with `check` retired, the static tier is the ONLY view of a layout
-  // violation — so the one-line message names the first and `details` carries
-  // every one: all errors, then the warnings the summary line never mentions.
   it("a layout failure carries EVERY violation in details, not just the first", async () => {
     tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-preflight-"));
     const dir = seed(tmp);
-    rmSync(path.join(dir, "code", "compute.js")); // placeholder points at a missing file
-    writeFileSync(path.join(dir, "code", "stray.js"), "return [];\n"); // orphan: no placeholder points here
+    rmSync(path.join(dir, "code", "compute.js"));
+    writeFileSync(path.join(dir, "code", "stray.js"), "return [];\n");
     const { mcp } = stub(wf(), {});
     const report = await runPreflight(baseCtx(dir, tmp, mcp, { flags: { simulate: false, offline: true } }));
     const layout = report.checks.find((c) => c.id === "layout")!;
@@ -245,12 +213,8 @@ describe("runPreflight (stubbed)", () => {
     assert.match(layout.message, /2 layout violations/, "the summary counts the ERRORS and names the first");
     assert.ok(/referenced file code\/compute\.js is missing/.test(details[0]), JSON.stringify(details));
     assert.ok(/orphan code file code\/stray\.js/.test(details[1]), JSON.stringify(details));
-    // …and the warning that the "2 violations" summary line never mentions —
-    // errors first, warnings after, so nothing `check` used to print is lost.
     assert.equal(details.length, 3, JSON.stringify(details));
     assert.ok(/still records|records code\/compute\.js/.test(details[2]), JSON.stringify(details));
-    // `remediation` is contractually a runnable command; the fix here is editing
-    // the files named above, so the finding deliberately carries none.
     assert.equal(layout.remediation, undefined);
   });
 
@@ -263,15 +227,13 @@ describe("runPreflight (stubbed)", () => {
     assert.equal(skipped.status, "skip");
     assert.match(skipped.reason!, /--no-typecheck was passed/);
     assert.match(skipped.unlock!, /drop --no-typecheck/);
-    // Without the flag the check still runs — it lands on the no-tsconfig skip
-    // here, a DIFFERENT skip, which is what proves the flag did the skipping.
     const ran = (await runPreflight(baseCtx(dir, tmp, mcp, { flags: offline }))).checks.find((c) => c.id === "types")!;
     assert.match(ran.reason!, /no tsconfig\.json/);
   });
 
   it("no check id reports on the draft: every verdict-bearing stage grades local code", async () => {
     tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-preflight-"));
-    const dir = seed(tmp, "return [{json:{x:999}}];\n"); // local ahead of the draft
+    const dir = seed(tmp, "return [{json:{x:999}}];\n");
     const { mcp, calls } = stub(wf(), { Compute: runData([{ x: 1 }]) });
     const report = await runPreflight(baseCtx(dir, tmp, mcp));
     const byId = new Map(report.checks.map((c) => [c.id, c]));
@@ -283,13 +245,9 @@ describe("runPreflight (stubbed)", () => {
     assert.equal(report.verdict, "caution");
   });
 
-  // The two sync checks read the same facts, so they must not contradict each
-  // other on one screen: a conflicting node does NOT match the draft, and
-  // "✓ parity local code matches the draft" printed one line above
-  // "✗ drift CONFLICT" is the report telling the user both at once.
   it("parity never claims a match while drift reports a CONFLICT", async () => {
     tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-preflight-"));
-    const dir = seed(tmp, "return [{json:{local:1}}];\n"); // local, draft and last-sync all differ
+    const dir = seed(tmp, "return [{json:{local:1}}];\n");
     const { mcp } = stub(wf({ nodes: wf().nodes.map((n) => (n.id === "c" ? { ...n, parameters: { jsCode: "return [{json:{remote:1}}];\n" } } : n)) }), {});
     const byId = new Map((await runPreflight(baseCtx(dir, tmp, mcp))).checks.map((c) => [c.id, c]));
     assert.equal(byId.get("drift")?.status, "fail", "precondition: this is a real conflict");
@@ -319,8 +277,6 @@ describe("runPreflight (stubbed)", () => {
     assert.equal(calls.length, 0, "offline made no MCP calls");
   });
 
-  // The Plan 59 inversion, pinned at the orchestrator: the retired `--offline`
-  // PROFILE implied the engine run; the flag does not.
   it("bare --offline does not reach the engine stage — the replay is opt-in", async () => {
     tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-preflight-"));
     const dir = seed(tmp);
@@ -339,8 +295,6 @@ describe("runPreflight (stubbed)", () => {
     const report = await runPreflight(baseCtx(dir, tmp, mcp, { requireIds: ["simulate"] }));
     const sim = report.checks.find((c) => c.id === "simulate");
     assert.equal(sim?.status, "fail", "simulate was skipped as opt-in, then promoted by --require");
-    // The unlock becomes the remediation — and it must name the FLAG now; the
-    // pre-Plan-59 text said "pass --full (or --offline)".
     assert.match(sim!.remediation!, /--simulate/);
     assert.doesNotMatch(sim!.remediation!, /--full/);
     assert.equal(report.verdict, "not ready");
@@ -353,7 +307,6 @@ describe("runPreflight (stubbed)", () => {
     const streamed: string[] = [];
     const report = await runPreflight(baseCtx(dir, tmp, mcp, { onCheck: (f) => streamed.push(f.id) }));
     assert.deepEqual(streamed, report.checks.map((c) => c.id), "every check streamed once, in order");
-    // a summary render must not throw
     const lines: string[] = [];
     const log: Log = { info: (m) => lines.push(m), ok() {}, warn() {}, error() {} };
     renderPreflightSummary(report, log);
@@ -362,11 +315,8 @@ describe("runPreflight (stubbed)", () => {
 
   it("stays read-only on a TTY where local differs from an unpublished draft", async () => {
     tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-preflight-"));
-    const dir = seed(tmp, "return [{json:{x:999}}];\n"); // local ahead of the (unpublished) draft
+    const dir = seed(tmp, "return [{json:{x:999}}];\n");
     const { mcp, calls } = stub(wf(), { Compute: runData([{ x: 1 }]) });
-    // The sharpest case: `test` on an unpublished workflow pushes WITHOUT a
-    // prompt. Plan 60 removed the seam that used to hold preflight back — the
-    // guarantee now comes from preflight never invoking runTest at all.
     const origIn = process.stdin.isTTY;
     const origOut = process.stdout.isTTY;
     try {
@@ -428,7 +378,7 @@ describe("runPreflight (stubbed)", () => {
   it("auto-fetches the newest capture before the runtime tier when a key is set", async () => {
     tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-preflight-"));
     const dir = seed(tmp);
-    rmSync(path.join(dir, "executions", "301.json")); // no local capture → must auto-fetch
+    rmSync(path.join(dir, "executions", "301.json"));
     const { mcp } = stub(wf(), { Compute: runData([{ x: 1 }]) });
     let fetched = false;
     const api = () => ({
@@ -437,7 +387,6 @@ describe("runPreflight (stubbed)", () => {
         return [{ id: 305, workflowId: "wf1", data: { resultData: { runData: { Hook: runData([{ n: 1 }]), Compute: runData([{ x: 1 }]) } } } }];
       },
     }) as any;
-    // --simulate: the runtime consumer that makes a pin source worth fetching
     const report = await runPreflight(baseCtx(dir, tmp, mcp, { flags: { simulate: true, offline: false }, restAvailable: true, noFetch: false, api }));
     assert.equal(fetched, true, "auto-fetch ran");
     const capture = report.checks.find((c) => c.id === "capture");
@@ -457,14 +406,12 @@ describe("runPreflight (stubbed)", () => {
   });
 
   it("a stale capture is info when nothing consumes it, warn when the runtime tier does", async () => {
-    // Same rule as the missing-capture case: only a run that actually EXECUTES a
-    // runtime stage should lose points over a stale pin.
     for (const [simulate, expected] of [[false, "info"], [true, "warn"]] as const) {
       tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-preflight-"));
       const dir = seed(tmp);
       const capFile = path.join(dir, "executions", "301.json");
       const cap = JSON.parse(readFileSync(capFile, "utf8"));
-      cap.workflowVersionId = "v-predates-draft"; // wf() draft is v1 → stale
+      cap.workflowVersionId = "v-predates-draft";
       writeFileSync(capFile, JSON.stringify(cap));
       const { mcp } = stub(wf(), { Compute: runData([{ x: 1 }]) });
       const report = await runPreflight(baseCtx(dir, tmp, mcp, { flags: { simulate, offline: false } }));

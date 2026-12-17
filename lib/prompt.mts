@@ -5,9 +5,6 @@ export interface Prompt {
   close(): void;
 }
 
-/** The streams a prompt reads and writes — the real stdio by default, or an
- * injected pair in tests (the same trick `runPicker` uses since Plan 22: no
- * pty, no new dependency). */
 export interface PromptStreams {
   input?: NodeJS.ReadableStream;
   output?: NodeJS.WritableStream;

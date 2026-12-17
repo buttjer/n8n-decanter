@@ -1,6 +1,3 @@
-// Ambient globals available inside n8n Code nodes ("Run Once for All Items" /
-// "Run Once for Each Item"). Pragmatic subset — loose where n8n is dynamic.
-
 interface N8nBinaryData {
   data: string;
   mimeType: string;

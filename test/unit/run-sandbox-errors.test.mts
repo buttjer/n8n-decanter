@@ -1,18 +1,3 @@
-// Plan 31 Task 4 + the JSON hand-off: how errors that ESCAPE a node body look
-// at the CLI surface once `node run` is sandboxed by default.
-//
-// - A removed global or a refused `import()` gets one friendly message that
-//   names the thing and points at `--unsafe` (sandboxed mode only).
-// - A CommonJS name (`require`, `__dirname`, …) gets its own message in BOTH
-//   modes, pointing at `import` — `--unsafe` would not fix it (operator
-//   decision 1, 2026-11-03).
-// - Every other error keeps today's message.
-// - Values JSON refuses (circular, BigInt) name the item, never DataCloneError.
-// - A body that never settles must not hang the CLI or exit 0.
-//
-// Driven through the real CLI as an async subprocess, cwd in a mkdtemp dir —
-// never by importing lib/. Escape-vector, reachability and byte-identity
-// coverage lives in run-sandbox.test.mts, not here.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -37,12 +22,9 @@ interface Run {
 const ANSI = /\u001b\[[0-9;]*m/g;
 const plain = (s: string) => s.replace(ANSI, "");
 
-/** Run the CLI; never rejects — the exit code is what the tests assert. */
 function cli(cwd: string, args: string[], timeout = 30_000): Promise<Run> {
   const env = { ...process.env };
-  delete env.DEBUG; // DEBUG=1 appends a stack, which would change the message lines
-  // Colour switches change console formatting; keep the output independent
-  // of the environment the suite happens to run in.
+  delete env.DEBUG;
   delete env.FORCE_COLOR;
   delete env.NO_COLOR;
   return new Promise((resolve) => {
@@ -59,7 +41,6 @@ function cli(cwd: string, args: string[], timeout = 30_000): Promise<Run> {
 }
 
 let seq = 0;
-/** A fresh directory with the given files (relative path → content). */
 function workdir(files: Record<string, string>): string {
   const dir = path.join(ROOT, `case-${++seq}`);
   for (const [rel, content] of Object.entries(files)) {
@@ -69,7 +50,6 @@ function workdir(files: Record<string, string>): string {
   return dir;
 }
 
-/** A workflow.json that puts `file` in runOnceForEachItem mode. */
 const perItemWorkflow = (file: string) =>
   JSON.stringify({
     nodes: [
@@ -88,11 +68,9 @@ const fixture = (n: number) => JSON.stringify({ input: Array.from({ length: n },
 
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-/** The sandbox message, exactly as the contract words it, as a whole line. */
 const sandboxMsg = (name: string) =>
   new RegExp(`^✗ \`${esc(name)}\` is not available in sandboxed \`node run\` — pass \`--unsafe\` to allow host access\\.$`, "m");
 
-/** The CommonJS message, exactly, as a whole line. */
 const cjsMsg = (name: string) =>
   new RegExp(
     `^✗ \`${esc(name)}\` is not available in \`node run\` — node files are ES modules: use a top-level \`import\` \\(npm packages need \`bundleDependencies\` in decanter\\.config\\.json\\)\\.$`,
@@ -119,8 +97,6 @@ describe("node run: a removed global or a refused import() gets the sandbox mess
   });
 
   it("uncaught fetch(…) names `fetch`", async () => {
-    // Loopback discard port, not a hostname: if fetch were reachable the call
-    // fails fast on a refused connection instead of waiting on DNS.
     const dir = workdir({ "n.js": 'await fetch("http://127.0.0.1:9/");\nreturn [];\n' });
     const r = await cli(dir, ["node", "run", "n.js"]);
     assert.equal(r.code, 1, r.stdout + r.stderr);
@@ -136,8 +112,6 @@ describe("node run: a removed global or a refused import() gets the sandbox mess
 });
 
 describe("node run: CommonJS names get the import message in both modes, without the --unsafe hint", () => {
-  // All five names the operator's plan lists, each in both modes — the CLI is
-  // ESM, so none of them exists in-process either.
   const cases: Array<[string, string]> = [
     ["require", 'const fs = require("fs");\nreturn [{ json: { t: typeof fs } }];\n'],
     ["module", "module.exports = 1;\nreturn [];\n"],
@@ -188,9 +162,6 @@ describe("node run: every other error keeps its message", () => {
   });
 
   it("a body that catches its own ReferenceError gets the raw message, not the friendly one", async () => {
-    // Red today for a different reason than later: today `process` exists, so
-    // nothing throws and `msg` is null. Sandboxed, the body must see V8's own
-    // text — the mapping applies only to errors that escape the body.
     const dir = workdir({
       "n.js":
         'let msg = null;\ntry { process.env.X; } catch (e) { msg = e instanceof ReferenceError ? e.message : "other: " + e; }\nreturn [{ json: { msg } }];\n',
@@ -233,7 +204,6 @@ describe("node run: an opted-in npm dependency that reads process at load", () =
 });
 
 describe("node run: values JSON refuses name the item", () => {
-  /** `notIndex`: the index a wrong implementation would report instead. */
   const assertNamesItem = (r: Run, index: number, notIndex?: number) => {
     assert.equal(r.code, 1, r.stdout + r.stderr);
     assert.match(r.stdout + r.stderr, new RegExp(`\\bitem ${index}\\b`));
@@ -253,10 +223,6 @@ describe("node run: values JSON refuses name the item", () => {
     assertNamesItem(await cli(dir, ["node", "run", "n.js"]), 2);
   });
 
-  // Per-item: input item 0 returns undefined and is dropped, so the input
-  // index differs from the index in the collected output. The contract names
-  // the INPUT index; a worker that serializes the collected array at the end
-  // and reports that array's index fails here.
   it("per-item: a circular return for input item 2 (output index 1)", async () => {
     const dir = workdir({
       "workflow.json": perItemWorkflow("n.js"),
@@ -287,9 +253,6 @@ describe("node run: a body that never settles", () => {
   });
 
   it("an error thrown outside the body's promise (a worker error event) is reported, not swallowed", async () => {
-    // Green today: in-process, the uncaught throw crashes the CLI with exit 1.
-    // Sandboxed, it surfaces as the worker's `error` event, which must not be
-    // dropped in favour of the never-returned path or an exit 0.
     const dir = workdir({ "n.js": 'setTimeout(() => { throw new Error("late-boom"); });\nawait new Promise(() => {});\nreturn [];\n' });
     const r = await cli(dir, ["node", "run", "n.js"], 15_000);
     assert.equal(r.signal, null, "the CLI must exit on its own, not be killed by the test timeout");

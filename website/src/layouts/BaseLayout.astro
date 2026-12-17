@@ -7,11 +7,8 @@ import { href } from "../lib/url";
 interface Props {
   title: string;
   description?: string;
-  /** Keep the page out of search indexes — for unlisted pages shared by link. */
   noindex?: boolean;
-  /** og:type — pages default to "website"; articles pass "article". */
   ogType?: string;
-  /** Page-specific social card (site-relative path under public/); falls back to the site-wide card. */
   image?: string;
 }
 
@@ -23,7 +20,6 @@ const {
   image = "/og.png",
 } = Astro.props;
 
-// Absolute URL for the social card (needs Astro.site set); 1200×630.
 const ogImage = Astro.site ? new URL(href(image), Astro.site) : undefined;
 ---
 
@@ -52,7 +48,6 @@ const ogImage = Astro.site ? new URL(href(image), Astro.site) : undefined;
     {Astro.site && <link rel="canonical" href={new URL(Astro.url.pathname, Astro.site)} />}
     <slot name="head" />
     <script is:inline>
-      // Runs before paint to avoid a light-mode flash on dark-theme visits.
       const stored = localStorage.getItem("theme");
       const dark = stored ? stored === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
       document.documentElement.classList.toggle("dark", dark);

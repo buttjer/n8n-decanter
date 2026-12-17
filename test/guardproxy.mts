@@ -1,10 +1,3 @@
-// Focused suite for the MCP guard in both transports: the HTTP guard-proxy
-// (lib/mcpserve.mts, `mcp serve`, Plan 33 Task 4) and the stdio guard
-// (lib/mcpconnect.mts, `mcp connect` — what the scaffolded .mcp.json spawns).
-// Both ride a scripted upstream "n8n" MCP endpoint: pass-through (incl. SSE
-// decoding), the jsCode block, fail-closed parsing, the session secret
-// (HTTP) / session-id management (stdio), the body cap, and the upstream-401
-// token refresh. Binds localhost ports — sandboxes may block that.
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
@@ -28,10 +21,9 @@ const log: Log = {
   error: (m) => logs.push(`error ${m}`),
 };
 
-// ---------- scripted upstream n8n MCP endpoint ----------
 const seen: Array<{ auth: string | undefined; session: string | undefined; body: string }> = [];
-let upstream401s = 0; // when > 0, that many next requests answer 401
-let upstream403s = 0; // ditto for 403 — a switched-off MCP server (Plan 74)
+let upstream401s = 0;
+let upstream403s = 0;
 const upstream = http.createServer((req, res) => {
   let body = "";
   req.on("data", (c) => (body += c));
@@ -48,13 +40,8 @@ const upstream = http.createServer((req, res) => {
     }
     if (req.method === "DELETE") return void res.writeHead(200).end();
     const msg = body === "" ? {} : JSON.parse(body);
-    // notifications get n8n's 202-empty — the stdio guard must emit nothing
     if (typeof msg.method === "string" && msg.method.startsWith("notifications/")) return void res.writeHead(202).end();
-    // answer as SSE (the shape the pass-through must not mangle)
     res.writeHead(200, { "content-type": "text/event-stream", "mcp-session-id": "up-sess-1" })
-      // `content` rides alongside `echo` for TOOL CALLS only — a real
-      // `initialize` result carries none, and that difference is what the Plan 68
-      // notice tests exercise: the queue must survive a message it cannot ride.
       .end(`event: message\ndata: ${JSON.stringify({
         jsonrpc: "2.0",
         id: msg.id ?? null,
@@ -67,14 +54,6 @@ const upstream = http.createServer((req, res) => {
 await new Promise<void>((r) => upstream.listen(0, "127.0.0.1", () => r()));
 const upstreamHost = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
 
-// A stub client: the proxy needs authHeaders() and canRefresh, plus callTool()
-// since the publish gate (Plan 64 task 3c) reads the draft before letting a
-// publish through. `draftNodes` is what that read returns; null makes it throw,
-// which is the fail-closed path.
-//
-// `upstreamAuthMode` flips the stub into the Plan 92 shape: no headers at all,
-// and nothing to refresh — the same two things a real upstream-mode client
-// answers.
 let refreshes = 0;
 let draftNodes: unknown[] | null = [];
 let upstreamAuthMode = false;
@@ -99,13 +78,9 @@ const mcpStub = {
 
 const codeNode = (name: string, jsCode: string) => ({ id: `c-${name}`, name, type: "n8n-nodes-base.code", parameters: { jsCode } });
 const publishCall = (id = 1) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "publish_workflow", arguments: { workflowId: "wf1" } } });
-/** The error text out of a blocked tool result, whichever transport produced it. */
 const blockText = (msg: any): string => JSON.parse(msg.result.content[0].text).error;
 
-// Recording mirror (Plan 51 Part A): the guard calls schedule(id) after
-// forwarding a non-blocked update_workflow; assert the hook fires correctly.
 const scheduled: string[] = [];
-/** Notices the mirror wants delivered; a test pushes here, the guard drains it. */
 const pendingNotices: string[] = [];
 const mirrorStub = {
   schedule: (id: string) => scheduled.push(id),
@@ -151,9 +126,6 @@ await step("pass-through: harmless calls forward with the REAL token; SSE + sess
   assert.equal(fwd.auth, "Bearer real-n8n-token", "agent secret swapped for the real credential");
 });
 
-// Both transports share `guardMessage`; they must not drift in what they RECORD
-// either, or an audit trail means different things depending on how the agent
-// happens to be wired.
 await step("http guard logs: same startup line and same NAME-ONLY audit trail as the stdio guard", async () => {
   assert.ok(
     logs.some((l) => /^info guard: ready — forwarding all n8n MCP tools to .* blocking jsCode writes in update_workflow$/.test(l)),
@@ -198,14 +170,11 @@ await step("the guard: update_workflow carrying jsCode (any depth) is blocked wi
 });
 
 await step("no op-type enumeration: a jsCode key nested anywhere blocks; other tools with jsCode pass", async () => {
-  // nested deep inside an unknown future op shape → still blocked
   const nested = { params: { name: "update_workflow", arguments: { future: [{ deeper: { jsCode: "x" } }] } } };
   const blocked = await post(rpc(nested));
   assert.equal(JSON.parse(blocked.text).result.isError, true);
-  // a different tool (e.g. validate_workflow with code) is not update_workflow → passes
   const other = await post(rpc({ params: { name: "validate_workflow", arguments: { code: "workflow('a','b')" } } }));
   assert.match(other.text, /"echo":"validate_workflow"/);
-  // pure helpers agree
   assert.equal(containsJsCodeKey({ a: [{ b: { jsCode: "x" } }] }), true);
   assert.equal(containsJsCodeKey({ a: "jsCode" }), false, "values are not keys");
   assert.equal(guardMessage({ method: "initialize" }), null);
@@ -219,10 +188,8 @@ await step("the setNodeParameter bypass is closed: jsCode via a path+value op is
   assert.equal(r.status, 200);
   assert.equal(JSON.parse(r.text).result?.isError, true, "setNodeParameter jsCode write blocked: " + r.text);
   assert.equal(seen.length, before, "the disguised write never reached n8n");
-  // the deeper pointer form (/parameters/jsCode) is blocked too
   const r2 = await post(rpc({ params: { name: "update_workflow", arguments: { workflowId: "wf1", operations: [{ type: "setNodeParameter", nodeName: "Transform", path: "/parameters/jsCode", value: "x" }] } } }));
   assert.equal(JSON.parse(r2.text).result?.isError, true);
-  // a setNodeParameter to a NON-code field still passes (structure op)
   const r3 = await post(rpc({ params: { name: "update_workflow", arguments: { workflowId: "wf1", operations: [{ type: "setNodeParameter", nodeName: "Transform", path: "/mode", value: "runOnceForEachItem" }] } } }));
   assert.match(r3.text, /"echo":"update_workflow"/, "non-jsCode setNodeParameter passes: " + r3.text);
 });
@@ -248,13 +215,6 @@ await step("upstream 401 → one forced token refresh, then the retry succeeds",
   assert.equal(refreshes, before + 1, "exactly one forced refresh");
   assert.equal(seen[seen.length - 1].auth, "Bearer refreshed-token", "retry used the refreshed token");
 });
-
-// ---------- the publish gate, on BOTH transports (Plan 64 task 3c) ----------
-// `n8n-decanter publish` refuses a draft with dangling refs, but the raw MCP
-// tool used to sail straight past it — so an agent could ship exactly what the
-// rest of Plan 64 exists to catch. The gate is async (it needs a read), which is
-// why it is separate from the synchronous `guardMessage`; both transports share
-// it, and the stdio step below drives the SAME cases so they cannot drift.
 
 const PUBLISH_CASES = [
   { name: "clean draft forwards", nodes: [codeNode("Fetch", "return [];")] as unknown[] | null, blocked: false },
@@ -299,11 +259,6 @@ await step("publish gate: the refusal routes both halves, and a failed read neve
 });
 
 
-// Plan 92. The twin of "agent secret swapped for the real credential" above:
-// in upstream mode there is no real credential to swap TO, and the thing that
-// must NOT happen is forwarding the agent's decanter session secret instead.
-// That secret authenticates the agent to decanter and means nothing to n8n —
-// sending it hands a local credential to another service.
 await step("upstream auth mode (HTTP): the agent's session secret is DROPPED, not forwarded", async () => {
   upstreamAuthMode = true;
   try {
@@ -338,9 +293,6 @@ await step("close removes the discovery file", async () => {
   assert.ok(!existsSync(path.join(configDir, PROXY_STATE_FILE)));
 });
 
-// ---------- the stdio guard (`mcp connect`) ----------
-
-/** Run the stdio guard on PassThrough pipes with a line-at-a-time reader. */
 function startStdio(host = upstreamHost) {
   const input = new PassThrough();
   const output = new PassThrough();
@@ -406,10 +358,6 @@ await step("stdio guard: a jsCode write is answered locally, upstream untouched"
   assert.equal(seen.length, before, "the write never reached n8n");
 });
 
-// Plan 68: the live mirror runs a full `pull`, so it can overwrite an unpushed
-// local edit. It always warned — to a stderr-only logger, which is the one
-// stream an agent structurally cannot read, so the party able to react never
-// heard. The result of a tool call is the channel it does read.
 await step("stdio: a live-mirror clobber notice rides the next tool result, exactly once", async () => {
   pendingNotices.push("n8n-decanter live mirror: overwrote unpushed local changes in code/main.js");
 
@@ -419,18 +367,12 @@ await step("stdio: a live-mirror clobber notice rides the next tool result, exac
   assert.match(carried.result.content[0].text, /^ok: search_workflows/, "the upstream result survives");
   assert.match(carried.result.content[0].text, /overwrote unpushed local changes in code\/main\.js/, "the notice reached the agent");
 
-  // Drained, not repeated — a warning that re-appears on every later call is
-  // noise the agent learns to skip, which is how it stops being read at all.
   stdio.send({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "search_workflows", arguments: {} } });
   const clean = JSON.parse(await stdio.next());
   assert.equal(clean.id, 6);
   assert.doesNotMatch(clean.result.content[0].text, /overwrote unpushed/, "the notice is delivered once");
 });
 
-// A notice must never be swallowed by a message that cannot carry it: the queue
-// is only drained once the guard knows this message has a text result to append
-// to. Otherwise a handshake landing between the pull and the next tool call
-// would eat the warning — the exact silent-loss shape this plan is about.
 await step("stdio: a notice survives a message that cannot carry it, and lands on the next one", async () => {
   pendingNotices.push("n8n-decanter live mirror: overwrote unpushed local changes in code/other.js");
 
@@ -444,10 +386,6 @@ await step("stdio: a notice survives a message that cannot carry it, and lands o
   assert.match(later.result.content[0].text, /code\/other\.js/, "the notice waited for a message that could carry it");
 });
 
-// The guard used to speak ONLY when it blocked, so an empty log meant either
-// "ran, blocked nothing" or "never started" — indistinguishable exactly when it
-// matters (a Plan 35 harness bug left the guard dead for three field-test rounds
-// and the silence read as innocence). Startup line + per-call audit trail fix that.
 await step("stdio guard logs: a startup line, then one NAME-ONLY line per forwarded tool call", async () => {
   assert.ok(
     logs.some((l) => /^info guard: ready — forwarding all n8n MCP tools to .* blocking jsCode writes in update_workflow$/.test(l)),
@@ -475,8 +413,6 @@ await step("stdio guard logs: protocol noise is not audited, and a blocked call 
 });
 
 await step("stdio live mirror: a forwarded update_workflow schedules a refresh; a blocked jsCode write does not", async () => {
-  // the stdio guard schedules AFTER forward() returns (a tick past the response
-  // line), so settle microtasks before asserting the fire-and-forget schedule
   const settle = () => new Promise((r) => setImmediate(r));
   scheduled.length = 0;
   stdio.send({ jsonrpc: "2.0", id: 40, method: "tools/call", params: { name: "update_workflow", arguments: { workflowId: "wf-stdio", operations: [{ type: "renameNode", oldName: "A", newName: "B" }] } } });
@@ -525,14 +461,9 @@ await step("stdio upstream down: an id'd request gets a JSON-RPC error naming th
   await dead.end();
 });
 
-// The wording of these two is load-bearing, not cosmetic: it is the FIRST thing
-// an agent sees when the instance rejects it, and two blind rounds watched an
-// agent read the old 401 ("run `n8n-decanter init`") and tell its user the
-// project had never been set up — sending them through a pointless init while
-// the .env sat there, correct, with a merely rotated token.
 await step("upstream 401 (stdio): the refusal leads with the CAUSE, not with `init`", async () => {
   const s = startStdio();
-  upstream401s = 2; // the guard swallows the first with one forced token refresh
+  upstream401s = 2;
   s.send({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "search_workflows", arguments: {} } });
   const msg = JSON.parse(await s.next());
   assert.equal(msg.id, 21);
@@ -561,7 +492,7 @@ await step("upstream 403 (stdio): a switched-off MCP server is named, with n8n's
 
 await step("upstream 401 (stdio): names the proxy, and says `init` cannot fix it", async () => {
   upstreamAuthMode = true;
-  upstream401s = 1; // no forced-refresh retry to swallow one, so a single 401 is terminal
+  upstream401s = 1;
   const s = startStdio();
   const before = seen.length;
   try {

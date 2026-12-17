@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// Internal link check over the built site: every href/src in dist/ that
-// points into the site must resolve to a built file. Run after `astro build`.
 import { readdirSync, readFileSync, statSync, existsSync } from "node:fs";
 import path from "node:path";
 

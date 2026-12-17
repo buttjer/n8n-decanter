@@ -10,16 +10,8 @@ import { nodeFileContextDir } from "./state.mts";
 import type { Log, Workflow, WorkflowNode } from "./types.mts";
 import { isJsCodeNode, placeholderFile, splitMarker } from "./util.mts";
 
-// Re-exported: the emulated surface moved to lib/globals.mts (Plan 31), and
-// callers — test/unit/globals.test.mts among them — import it from here.
 export { buildGlobals };
 
-/**
- * Locate the node whose //@file: placeholder points at the given file (for
- * its run mode) plus the workflow's staticData. workflow.json sits next to
- * the file, or — code/ layout — one level up. `node` is null when there is
- * no workflow.json or no matching node (a bare file can still be run).
- */
 function findNodeContext(resolved: string): { node: WorkflowNode | null; staticData: unknown } {
   const dir = nodeFileContextDir(resolved, "workflow.json");
   if (dir === null) return { node: null, staticData: undefined };
@@ -35,7 +27,6 @@ function findNodeContext(resolved: string): { node: WorkflowNode | null; staticD
   return { node, staticData: wf.staticData };
 }
 
-/** Load and shape a fixture file; every field is optional. */
 function loadFixture(fixturePath: string | undefined): Fixture {
   if (!fixturePath) return {};
   const resolved = path.resolve(fixturePath);
@@ -49,37 +40,22 @@ function loadFixture(fixturePath: string | undefined): Fixture {
   return raw;
 }
 
-/** What one `node run` hands the execution boundary. */
 interface ExecRequest {
   code: string;
   mode: string;
   fixture: Fixture;
   node: WorkflowNode | null;
   staticData: unknown;
-  /** The CLI's environment snapshot, only under `--allow-env`. */
   env?: Record<string, string | undefined>;
 }
 
-/** What comes back: the item count of the RAW return, and its `JSON.stringify(…, null, 2)`. */
 interface ExecResult {
   count: number;
   text: string | undefined;
 }
 
-/**
- * The execution boundary (Plan 31 task 1). Both sides build the same globals
- * and run the same `executeBody` loop; they differ only in WHERE. Results
- * cross as JSON text either way, so stdout is byte-identical between them.
- */
 type Execute = (req: ExecRequest) => Promise<ExecResult>;
 
-/**
- * `--unsafe`: today's in-process AsyncFunction, with full host access. Still
- * maps a CommonJS name (Plan 31, "Friendly boundary errors", operator
- * decision 1) — `require`/`module`/`exports`/`__dirname`/`__filename` are
- * undefined here too (the CLI is ESM), and `--unsafe` would not fix that, so
- * the hint applies without the `--unsafe` text the sandbox message carries.
- */
 const executeInProcess: Execute = async (req) => {
   const globals = await buildGlobals(req.fixture, { node: req.node, staticData: req.staticData, env: req.env, console });
   let raw: unknown;
@@ -106,11 +82,6 @@ function colorsFor(stream: NodeJS.WriteStream): boolean {
   return stream.isTTY === true && depth() > 2;
 }
 
-/**
- * The default: one worker per invocation (lib/runsandbox.mts), resolved with
- * this module's own extension — `.mts` from the checkout, `.mjs` from the
- * built dist/ the npm package ships.
- */
 const executeSandboxed: Execute = (req) => {
   const ext = path.extname(fileURLToPath(import.meta.url));
   const entry = new URL(`./runsandbox${ext}`, import.meta.url);
@@ -120,13 +91,11 @@ const executeSandboxed: Execute = (req) => {
     debug: Boolean(process.env.DEBUG),
   };
   return new Promise<ExecResult>((resolve, reject) => {
-    // defence in depth: the worker deletes `process` anyway (requirement 4)
     const worker = new Worker(entry, { workerData, env: {} });
     let settled = false;
     const finish = (settle: () => void): void => {
       if (settled) return;
       settled = true;
-      // a body may leave timers running; they must not hold the CLI open
       void worker.terminate();
       settle();
     };
@@ -151,14 +120,6 @@ const executeSandboxed: Execute = (req) => {
   });
 };
 
-/**
- * Execute a Code node's body locally against a (fake) n8n context and print
- * what it returns. Offline; no credentials, no network. A managed source
- * (`.ts`, or a `.js` with a top-level import) is compiled with the same
- * esbuild pass as push; a plain `.js` runs verbatim (marker stripped if any
- * — though a non-managed file never carries one). The body runs sandboxed
- * unless `unsafe` (Plan 31).
- */
 export async function runNode(file: string, fixturePath: string | undefined, log: Log, opts: { allowEnv?: boolean; unsafe?: boolean } = {}): Promise<unknown> {
   const resolved = path.resolve(file);
   if (!existsSync(resolved)) throw new Error(`node file not found: ${file}`);

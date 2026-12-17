@@ -1,6 +1,3 @@
-// Offline unit tests for lib/simulate.mts — the scenario/capture loader +
-// route-B transform (Plan 7 task 2, scenarios Plan 37). No engine, no mock
-// server: pure file-in/JSON-out.
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -34,9 +31,6 @@ const warnings: string[] = [];
 const log: Log = { info() {}, ok() {}, warn: (m) => warnings.push(m), error() {} };
 afterEach(() => { warnings.length = 0; });
 
-// Every scaffold() dir is collected so the run cleans up after itself. Without
-// this the suite left one mkdtemp dir per call behind on every `npm test` —
-// 1882 of them (74 MB) had piled up in one dev /tmp before it was noticed.
 const tmpDirs: string[] = [];
 after(() => {
   for (const dir of tmpDirs) rmSync(dir, { recursive: true, force: true });
@@ -53,10 +47,8 @@ function scaffold(files: Record<string, string>): string {
 }
 
 const item = (json: unknown, i = 0) => ({ json, pairedItem: { item: i } });
-/** runData entry (single run, single output) for one node. */
 const run = (items: unknown[]) => [{ data: { main: [items] } }];
 
-/** Webhook(trigger) -> Compute(code, //@file) -> Tag(set) -> Fetch(http). */
 function baseWorkflow(): Workflow {
   return {
     id: "wf1", name: "Sim WF", versionId: "v1",
@@ -114,22 +106,18 @@ describe("buildSimulation — happy path", () => {
     assert.deepEqual(sim.pure.sort(), ["Compute", "Tag"]);
     assert.deepEqual(sim.pinned.sort(), ["Fetch", "Webhook"]);
 
-    // synthetic entry node prepended and wired to the (former) trigger
     const start = sim.workflow.nodes[0];
     assert.equal(start.name, SIM_START_NODE);
     assert.equal(start.type, "n8n-nodes-base.manualTrigger");
     assert.deepEqual((sim.workflow.connections as any)[SIM_START_NODE].main[0], [{ node: "Webhook", type: "main", index: 0 }]);
 
-    // trigger + network replaced by name-preserving Code nodes emitting the capture
     const webhook = nodeNamed(sim.workflow, "Webhook");
     assert.equal(webhook.type, "n8n-nodes-base.code");
     assert.match(String(webhook.parameters.jsCode), /"body":\{"n":21\}/);
     assert.match(String(nodeNamed(sim.workflow, "Fetch").parameters.jsCode), /"status":"ok"/);
 
-    // pure Code node materialized from its //@file source (no placeholder left)
     assert.equal(nodeNamed(sim.workflow, "Compute").parameters.jsCode, "return [{ json: { doubled: 42 } }];\n");
 
-    // captured map feeds the diff
     assert.deepEqual(sim.captured.get("Compute"), [item({ doubled: 42 })]);
     assert.equal(sim.workflow.active, false);
   });
@@ -150,7 +138,6 @@ describe("buildSimulation — hard errors", () => {
       "workflow.json": JSON.stringify(wf),
       ".decanter.json": JSON.stringify({ workflowId: "wf1", nodes: { c: { file: "code/compute.js" } } }),
       "code/compute.js": "return [];\n",
-      // Fetch ran and emitted -> Fetch2 was reachable, but Fetch2 has no data
       "executions/1.json": JSON.stringify({ id: 1, workflowId: "wf1", workflowVersionId: "v1", data: { resultData: { runData: {
         Webhook: run([item({})]), Compute: run([item({})]), Tag: run([item({})]), Fetch: run([item({ status: "ok" })]),
       } } } }),
@@ -184,8 +171,6 @@ describe("buildSimulation — hard errors", () => {
 });
 
 describe("buildSimulation — single-iteration loops (tier 1)", () => {
-  // Webhook(trigger) -> Loop(splitInBatches): output0=done -> Done(set),
-  //                                           output1=loop -> Work(code) -> back to Loop.
   function loopWorkflow(): Workflow {
     return {
       id: "wf2", name: "Loop WF", versionId: "v1",
@@ -198,8 +183,8 @@ describe("buildSimulation — single-iteration loops (tier 1)", () => {
       connections: {
         Webhook: { main: [[{ node: "Loop", type: "main", index: 0 }]] },
         Loop: { main: [
-          [{ node: "Done", type: "main", index: 0 }], // output 0 = done
-          [{ node: "Work", type: "main", index: 0 }], // output 1 = loop
+          [{ node: "Done", type: "main", index: 0 }],
+          [{ node: "Work", type: "main", index: 0 }],
         ] },
         Work: { main: [[{ node: "Loop", type: "main", index: 0 }]] },
       },
@@ -215,7 +200,6 @@ describe("buildSimulation — single-iteration loops (tier 1)", () => {
   it("allows a one-batch loop: the driver runs for real, isn't pinned or diffed", async () => {
     const runData = {
       Webhook: run([item({ n: 1 })]),
-      // splitInBatches ran twice: one batch pass (loop output), one final done pass
       Loop: [{ data: { main: [[], [item({ n: 1 })]] } }, { data: { main: [[item({ n: 1 })], []] } }],
       Work: run([item({ n: 1 })]),
       Done: run([item({ done: true })]),
@@ -226,7 +210,6 @@ describe("buildSimulation — single-iteration loops (tier 1)", () => {
     assert.ok(!sim.pure.includes("Loop"), "loop driver isn't a diffed pure node");
     assert.deepEqual(sim.pure.sort(), ["Done", "Work"]);
     assert.deepEqual(sim.pinned, ["Webhook"]);
-    // driver kept as its real type (runs for real), not replaced by a Code stub
     assert.equal(nodeNamed(sim.workflow, "Loop").type, "n8n-nodes-base.splitInBatches");
     assert.doesNotThrow(() => assertDryRunSafe(sim.workflow));
   });
@@ -250,17 +233,14 @@ describe("buildSimulation — single-iteration loops (tier 1)", () => {
     };
     const sim = await buildSimulation(scaffoldLoop(runData), "1", log, { allowMultiBatch: true });
     assert.equal(sim.bestEffortLoop, true);
-    assert.equal(sim.loopIterations, 2); // body Work ran twice → 2 batches
-    // a synthetic Limit cap was spliced in front of the driver, capping its input
+    assert.equal(sim.loopIterations, 2);
     const cap = sim.workflow.nodes.find((n) => n.name === `${SIM_CAP_PREFIX}Loop`);
     assert.ok(cap, "expected a cap node in front of the loop driver");
     assert.equal(cap!.type, "n8n-nodes-base.limit");
-    assert.equal((cap!.parameters as { maxItems?: number }).maxItems, 1); // default batchSize
-    // the driver's incoming edge (from Webhook) now targets the cap, and cap -> Loop
+    assert.equal((cap!.parameters as { maxItems?: number }).maxItems, 1);
     const conns = sim.workflow.connections as Record<string, { main?: unknown[][] }>;
     assert.deepEqual((conns.Webhook.main as any)[0], [{ node: `${SIM_CAP_PREFIX}Loop`, type: "main", index: 0 }]);
     assert.deepEqual((conns[`${SIM_CAP_PREFIX}Loop`].main as any)[0], [{ node: "Loop", type: "main", index: 0 }]);
-    // still a valid dry-run workflow (Limit is on the pure allowlist)
     assert.doesNotThrow(() => assertDryRunSafe(sim.workflow));
   });
 });
@@ -268,7 +248,6 @@ describe("buildSimulation — single-iteration loops (tier 1)", () => {
 describe("buildSimulation — untaken / disabled exemptions", () => {
   it("neutralizes an unreached network node without demanding data", async () => {
     const wf = baseWorkflow();
-    // a disabled network node hanging off Tag: no runData, but exempt
     wf.nodes.push({ id: "d", name: "Disabled HTTP", type: "n8n-nodes-base.httpRequest", typeVersion: 4.2, position: [400, 200], parameters: {}, disabled: true } as WorkflowNode);
     const dir = scaffold({
       "workflow.json": JSON.stringify(wf),
@@ -280,20 +259,13 @@ describe("buildSimulation — untaken / disabled exemptions", () => {
     });
     const sim = await buildSimulation(dir, "1", log);
     const disabled = nodeNamed(sim.workflow, "Disabled HTTP");
-    assert.equal(disabled.type, "n8n-nodes-base.code"); // neutralized
+    assert.equal(disabled.type, "n8n-nodes-base.code");
     assert.match(String(disabled.parameters.jsCode), /reached unexpectedly/);
     assert.doesNotThrow(() => assertDryRunSafe(sim.workflow));
   });
 });
 
-// Plan 63 task 4: reachability is per-OUTPUT, not per-node. An IF emits on one
-// output per run — items in main[0] when it took "true", nothing in main[1] —
-// and every consumer used to read main[0] regardless of which edge it was
-// looking at. So the untaken branch's target counted as reachable (a demanded
-// gap the capture provably never reached) and was handed the OTHER branch's
-// items as its input sample.
 describe("buildSimulation — branch-aware reachability", () => {
-  /** Webhook -> Decide(if): output0 -> Taken(http), output1 -> NotTaken(http). */
   function branchingWorkflow(): Workflow {
     return {
       id: "wf1", name: "Branch WF", versionId: "v1",
@@ -311,7 +283,6 @@ describe("buildSimulation — branch-aware reachability", () => {
     };
   }
 
-  /** The capture took the TRUE branch: Decide emitted on main[0], nothing on main[1]. */
   function scaffoldBranching(): string {
     return scaffold({
       "workflow.json": JSON.stringify(branchingWorkflow()),
@@ -328,18 +299,16 @@ describe("buildSimulation — branch-aware reachability", () => {
   }
 
   it("does not demand data for the branch the capture never took", async () => {
-    // Before the fix `NotTaken` read Decide's main[0] — non-empty — and was
-    // reported as a gap the author had to fill for a path that never ran.
     const sim = await buildSimulation(scaffoldBranching(), "1", log);
     const notTaken = nodeNamed(sim.workflow, "NotTaken");
-    assert.equal(notTaken.type, "n8n-nodes-base.code"); // neutralized, not demanded
+    assert.equal(notTaken.type, "n8n-nodes-base.code");
     assert.match(String(notTaken.parameters.jsCode), /reached unexpectedly/);
   });
 
   it("still demands data for a node the taken branch DID reach", async () => {
     const dir = scaffoldBranching();
     const capture = JSON.parse(readFileSync(path.join(dir, "executions/1.json"), "utf8")) as { data: { resultData: { runData: Record<string, unknown> } } };
-    delete capture.data.resultData.runData.Taken; // reachable on main[0], no data
+    delete capture.data.resultData.runData.Taken;
     writeFileSync(path.join(dir, "executions/1.json"), JSON.stringify(capture));
     await assert.rejects(buildSimulation(dir, "1", log), /Taken/);
   });
@@ -347,8 +316,6 @@ describe("buildSimulation — branch-aware reachability", () => {
   it("fills the gap's input sample from the branch that actually fed it", async () => {
     const dir = scaffoldBranching();
     const capture = JSON.parse(readFileSync(path.join(dir, "executions/1.json"), "utf8")) as { data: { resultData: { runData: Record<string, unknown> } } };
-    // Decide took the FALSE branch this time, so NotTaken is the reachable gap
-    // and its input must be the false branch's items — not the true branch's.
     capture.data.resultData.runData.Decide = [{ data: { main: [[], [item({ side: "no" })]] } }];
     delete capture.data.resultData.runData.Taken;
     writeFileSync(path.join(dir, "executions/1.json"), JSON.stringify(capture));
@@ -359,12 +326,7 @@ describe("buildSimulation — branch-aware reachability", () => {
   });
 });
 
-// Plan 66 task 3: a pinned node's stand-in is a Code node, which has ONE
-// output — so everything behind its error output (or any further output) used
-// to get no input at all, emit nothing, and let the run pass anyway. Each extra
-// output now replays through its own stand-in.
 describe("multi-output pins (Plan 66)", () => {
-  /** Webhook -> Fetch(http, error output): main[0] -> OnOk(set), main[1] -> OnError(noOp). */
   function errorOutputWf(): Workflow {
     return {
       id: "wf1", name: "Err WF", versionId: "v1",
@@ -412,10 +374,7 @@ describe("multi-output pins (Plan 66)", () => {
 
   it("fires the stand-in from the original's input, NOT from the synthetic trigger", async () => {
     const sim = await buildSimulation(scaffoldErrorOutput(bothOutputs), "1", log);
-    // Same upstream as the original: it replays only when the original would.
     assert.deepEqual(conn(sim.workflow, "Webhook").main[0].map((t) => t.node).sort(), ["Fetch", `${SIM_OUT_PREFIX}1__Fetch`].sort());
-    // An entry-wired stand-in would inject the error branch even on a replay
-    // whose upstream took another path — the run would contradict itself.
     assert.equal(conn(sim.workflow, SIM_START_NODE).main[0].some((t) => t.node.startsWith(SIM_OUT_PREFIX)), false);
   });
 
@@ -434,15 +393,11 @@ describe("multi-output pins (Plan 66)", () => {
 
   it("keeps the dry-run guarantee — stand-ins are Code nodes, so nothing executable slipped in", async () => {
     const sim = await buildSimulation(scaffoldErrorOutput(bothOutputs), "1", log);
-    assert.doesNotThrow(() => assertDryRunSafe(sim.workflow)); // also asserted inside buildSimulation
+    assert.doesNotThrow(() => assertDryRunSafe(sim.workflow));
   });
 });
 
-// Plan 65: `scenario check` and `test` enforced different node sets, so a
-// capture-seeded scenario could be green here and rejected there — with no
-// supported way to fix it, because `scenario create` refused an existing file.
 describe("scenario ↔ test gate parity (Plan 65)", () => {
-  /** Webhook -> Decide(if): output0 -> Taken(http), output1 -> NotTaken(http). */
   function branchWf(): Workflow {
     return {
       id: "wf1", name: "Branch WF", versionId: "v1",
@@ -459,7 +414,6 @@ describe("scenario ↔ test gate parity (Plan 65)", () => {
       settings: { executionOrder: "v1" },
     };
   }
-  /** The capture took the TRUE branch, so NotTaken never ran and was never reached. */
   const dirWithCapture = () => scaffold({
     "workflow.json": JSON.stringify(branchWf()),
     ".decanter.json": JSON.stringify({ workflowId: "wf1", nodes: {} }),
@@ -485,14 +439,9 @@ describe("scenario ↔ test gate parity (Plan 65)", () => {
       data: { resultData: { runData: Record<string, unknown> } };
       _decanterScenario: { fill: Array<{ node: string }>; notExercised?: string[] };
     };
-    // pinned to zero items — satisfies `test` without inventing output, and the
-    // node cannot touch the real world
     assert.deepEqual(written.data.resultData.runData.NotTaken, [{ data: { main: [[]] } }]);
-    // …and the claim is visible, not hidden
     assert.deepEqual(written._decanterScenario.notExercised, ["NotTaken"]);
-    // it is NOT a fill entry: nobody is being asked to author it
     assert.equal(written._decanterScenario.fill.some((f) => f.node === "NotTaken"), false);
-    // both gates now agree on this scenario
     assert.deepEqual(testPinGaps(branchWf(), written.data.resultData.runData as never), []);
   });
 
@@ -504,7 +453,7 @@ describe("scenario ↔ test gate parity (Plan 65)", () => {
         _decanterScenario: { source: "capture", createdAt: "2026-08-04", guidance: "", fill: [] },
       }),
     });
-    assert.equal(checkScenarios(dir, "short", log), 0); // still VALID for simulate
+    assert.equal(checkScenarios(dir, "short", log), 0);
     assert.ok(warnings.some((w) => /`test` needs 1 more node.*NotTaken/.test(w)), `expected a test-gate warning, got: ${warnings.join(" | ")}`);
     assert.ok(warnings.some((w) => /--extend/.test(w)), "the warning must name the way out");
   });
@@ -524,7 +473,7 @@ describe("scenario ↔ test gate parity (Plan 65)", () => {
       _decanterScenario: { fill: Array<{ node: string }> };
     };
     assert.deepEqual(after._decanterScenario.fill.map((f) => f.node), ["NotTaken"]);
-    assert.deepEqual(after.data.resultData.runData.Webhook, run([item({ keep: "me" })])); // untouched
+    assert.deepEqual(after.data.resultData.runData.Webhook, run([item({ keep: "me" })]));
   });
 
   it("--extend on an already-complete scenario is a no-op, not an error", async () => {
@@ -539,10 +488,6 @@ describe("scenario ↔ test gate parity (Plan 65)", () => {
     await assert.rejects(writeScenario(dir, { slug: "nope", extend: true }, log), /no scenario "nope" to extend/);
   });
 
-  // Plan 76: the gaps come from the LOCAL workflow.json; the instance only ever
-  // supplied the per-node JSON Schemas, and those are an annotation. A scaffold
-  // with no schemas is a less-annotated scenario, not an invalid one — which is
-  // what makes `preflight --offline --simulate` reachable with no instance.
   it("scaffolds with no schema oracle at all — every pinnable node still becomes a fill entry", async () => {
     const dir = scaffold({
       "workflow.json": JSON.stringify(branchWf()),
@@ -566,12 +511,8 @@ describe("scenario ↔ test gate parity (Plan 65)", () => {
   });
 });
 
-// Plan 63 tasks 7 + 8. Three messages that pointed the reader somewhere the
-// thing they needed was not, plus the size fact that was never printed.
 describe("scenario messages tell the truth about the file in front of you", () => {
   it("names the LEGACY marker key when that is the one in the file (task 8)", () => {
-    // `readScenarioMeta` has always accepted `_decanterMock`; the message
-    // hardcoded `_decanterScenario.fill`, i.e. a key literally not in the file.
     const legacy = {
       id: "old", data: { resultData: { runData: {} } },
       _decanterMock: { source: "capture", createdAt: "2026-01-01", guidance: "", fill: [{ node: "Fetch", type: "n8n-nodes-base.httpRequest", parameters: {}, inputSample: [] }] },
@@ -585,17 +526,12 @@ describe("scenario messages tell the truth about the file in front of you", () =
       id: "s", data: { resultData: { runData } },
       _decanterScenario: { source: "capture", createdAt: "2026-01-01", guidance: "", fill: [{ node: "Fetch", type: "n8n-nodes-base.httpRequest", parameters: {}, inputSample: [] }] },
     }) as never;
-    // absent entirely → "add runData"
     assert.throws(() => validateScenarioRunData(withFill({}), "s"), /add runData for Fetch/);
-    // present but empty → say so, and show the "emits nothing" spelling
     assert.throws(() => validateScenarioRunData(withFill({ Fetch: [] }), "s"), /EMPTY runs array/);
     assert.throws(() => validateScenarioRunData(withFill({ Fetch: [] }), "s"), /\[\{"data":\{"main":\[\[\]\]\}\}\]/);
   });
 
   it("a graph-derived gap does NOT send the reader to the fill block (task 8)", async () => {
-    // These names come from the WORKFLOW GRAPH, so they are by definition not in
-    // `fill` — the old wording ("see the _decanterScenario block") sent the field
-    // report hunting for entries that were never there.
     const dir = scaffoldBase(undefined, {
       [`${SCENARIOS_DIR}/thin.json`]: JSON.stringify({
         id: "thin",
@@ -615,18 +551,14 @@ describe("scenario messages tell the truth about the file in front of you", () =
   it("prints the scenario's size, and warns when it is about to be committed (task 7)", async () => {
     const dir = scaffoldBase();
     await writeScenario(dir, { execId: "1", slug: "small" }, log);
-    const infos = [...warnings]; // the recorder below collects warns; size lands on ok/info
-    assert.ok(infos.length >= 0); // (kept so the recorder is exercised even when quiet)
+    const infos = [...warnings];
+    assert.ok(infos.length >= 0);
     const file = path.join(dir, SCENARIOS_DIR, "small.json");
     assert.ok(existsSync(file));
-    // a small scenario must NOT trip the commit warning
     assert.equal(warnings.some((w) => /TRACKED/.test(w)), false, `small scenario should not warn: ${warnings.join(" | ")}`);
   });
 
   it("an oversized scenario names both remedies, and does not claim it is already committed", async () => {
-    // ~2 MB of runData: 8k items, each a payload big enough to clear the 1 MB
-    // threshold once indented. `scenario create` never commits (only pull/push
-    // sweep the folder), so the warning must offer an action, not a post-mortem.
     const fat = Array.from({ length: 8000 }, (_, i) => item({ id: i, payload: "x".repeat(120) }, i));
     const dir = scaffoldBase({ Webhook: run([item({ body: { n: 21 } })]), Compute: run(fat), Tag: run([item({ tagged: true })]), Fetch: run([item({ status: "ok" })]) });
     await writeScenario(dir, { execId: "1", slug: "fat" }, log);
@@ -657,7 +589,6 @@ describe("latestCaptureId", () => {
 });
 
 describe("gaps — SimulationGapError context", () => {
-  // Fetch -> Fetch2(http, no data): Fetch2 is a reachable, unpinned network node.
   function gapDir(): string {
     const wf = baseWorkflow();
     wf.nodes.push({ id: "h2", name: "Fetch2", type: "n8n-nodes-base.httpRequest", typeVersion: 4.2, position: [800, 0], parameters: { url: "http://x" } } as WorkflowNode);
@@ -679,7 +610,6 @@ describe("gaps — SimulationGapError context", () => {
     assert.equal(err.gaps[0].node, "Fetch2");
     assert.equal(err.gaps[0].type, "n8n-nodes-base.httpRequest");
     assert.deepEqual(err.gaps[0].parameters, { url: "http://x" });
-    // input = the captured items feeding Fetch2 (Fetch's output)
     assert.deepEqual(err.gaps[0].input, [item({ status: "ok" })]);
   });
 
@@ -695,7 +625,6 @@ describe("scenario create (writeScenario) + sourceFile resolution", () => {
     assert.ok(sourceFile(dir, "happy-path", "scenario")!.includes(`${SCENARIOS_DIR}/happy-path.json`));
     assert.ok(sourceFile(dir, "1", "capture")!.includes("executions/1.json"));
     assert.equal(sourceFile(dir, "nope", "scenario"), null);
-    // a scenario ref is kebab-slugged on lookup
     assert.ok(sourceFile(dir, "Happy Path", "scenario")!.includes("happy-path.json"));
   });
 
@@ -715,20 +644,18 @@ describe("scenario create (writeScenario) + sourceFile resolution", () => {
 
   it("promotes a capture to a named scenario, flagging gap nodes to fill", async () => {
     const dir = gapWorkflowDir();
-    const result = await writeScenario(dir, { execId: "1", slug: "happy path" }, log); // slug kebab-slugged
+    const result = await writeScenario(dir, { execId: "1", slug: "happy path" }, log);
     assert.equal(result.slug, "happy-path");
     assert.deepEqual(result.gaps, ["Fetch2"]);
     const scenario = JSON.parse(readFileSync(path.join(dir, SCENARIOS_DIR, "happy-path.json"), "utf8"));
-    // the scenario is a full copy of the capture (real runData preserved) + guidance block
     assert.deepEqual(scenario.data.resultData.runData.Fetch, run([item({ status: "ok" })]));
     assert.equal(scenario._decanterScenario.source, "capture");
     assert.equal(scenario._decanterScenario.sourceExecution, "1");
     assert.equal(scenario._decanterScenario.fill.length, 1);
     assert.equal(scenario._decanterScenario.fill[0].node, "Fetch2");
-    assert.equal(scenario._decanterScenario.fill[0].expectedSchema, undefined); // no --scaffold
+    assert.equal(scenario._decanterScenario.fill[0].expectedSchema, undefined);
     assert.deepEqual(scenario._decanterScenario.fill[0].inputSample, [{ status: "ok" }]);
     assert.ok(warnings.some((w) => /credentials\/PII/.test(w)), warnings.join("|"));
-    // refuses to clobber an existing scenario (protects hand-filled data)
     await assert.rejects(writeScenario(dir, { execId: "1", slug: "happy path" }, log), /scenario "happy-path" already exists/);
   });
 
@@ -751,8 +678,6 @@ describe("scenario create (writeScenario) + sourceFile resolution", () => {
     assert.ok(scenario.data.resultData.runData.Fetch, "runData survives the strip");
   });
 
-  // A prepare_test_pin_data result: Fetch2 gets a schema, and a from-scratch
-  // scaffold covers every pinnable node (Webhook + Fetch + Fetch2 here).
   const scaffoldResult = (schemas: Record<string, unknown>, without: string[] = []): PinDataScaffold => ({
     nodeSchemasToGenerate: schemas,
     nodesWithoutSchema: without,
@@ -769,7 +694,6 @@ describe("scenario create (writeScenario) + sourceFile resolution", () => {
     const scenario = JSON.parse(readFileSync(path.join(dir, SCENARIOS_DIR, "scaffolded.json"), "utf8"));
     assert.equal(scenario._decanterScenario.source, "capture+scaffold");
     assert.deepEqual(scenario._decanterScenario.fill[0].expectedSchema, schema);
-    // no value was invented — Fetch2 has no runData yet (still a gap to author)
     assert.equal(scenario.data.resultData.runData.Fetch2, undefined);
   });
 
@@ -777,13 +701,12 @@ describe("scenario create (writeScenario) + sourceFile resolution", () => {
     const dir = gapWorkflowDir();
     const schemas = { Webhook: { type: "object" }, Fetch: { type: "object" }, Fetch2: { type: "object" } };
     const result = await writeScenario(dir, { slug: "from-scratch", scaffold: scaffoldResult(schemas) }, log);
-    // Webhook, Fetch, Fetch2 are the pinnable (non-pure, enabled) nodes
     assert.deepEqual(result.gaps.sort(), ["Fetch", "Fetch2", "Webhook"]);
     const scenario = JSON.parse(readFileSync(path.join(dir, SCENARIOS_DIR, "from-scratch.json"), "utf8"));
     assert.equal(scenario._decanterScenario.source, "scaffold");
     assert.equal(scenario._decanterScenario.sourceExecution, undefined);
     assert.equal(scenario._decanterScenario.fill.length, 3);
-    assert.deepEqual(scenario.data.resultData.runData, {}); // nothing captured or invented
+    assert.deepEqual(scenario.data.resultData.runData, {});
   });
 
   it("refuses a from-scratch create without --scaffold (no capture, no schemas)", async () => {
@@ -807,7 +730,7 @@ describe("scenario create (writeScenario) + sourceFile resolution", () => {
   it("validateScenarioRunData: still reads the legacy _decanterMock marker (migrated files)", () => {
     const legacy = {
       id: 1, data: { resultData: { runData: { A: run([item({})]) } } },
-      _decanterMock: { fill: [{ node: "Enrich" }] }, // Enrich unfilled → incomplete
+      _decanterMock: { fill: [{ node: "Enrich" }] },
     } as any;
     assert.throws(() => validateScenarioRunData(legacy, "1"), /incomplete: add runData for Enrich/);
   });
@@ -840,11 +763,9 @@ describe("scenario create (writeScenario) + sourceFile resolution", () => {
       "workflow.json": JSON.stringify(wf),
       ".decanter.json": JSON.stringify({ workflowId: "wf1", nodes: { c: { file: "code/compute.js" } } }),
       "code/compute.js": "return [];\n",
-      // filled scenario: Fetch2 now has runData
       "scenarios/happy-path.json": JSON.stringify({ ...base, data: { resultData: { runData: {
         ...base.data.resultData.runData, Fetch2: run([item({ enriched: true })]),
       } } } }),
-      // unfilled scenario: Fetch2 absent → validator flags it before the transform
       "scenarios/unfilled.json": JSON.stringify(base),
     });
     const sim = await buildSimulation(dir, "happy-path", log, { source: "scenario" });
@@ -859,8 +780,8 @@ describe("scenario provenance", () => {
     const exec = {
       data: { resultData: { runData: { Compute: run([item({})]), Fetch: run([item({})]), Fetch2: run([item({})]) } } },
       _decanterScenario: { source: "capture+scaffold", fill: [
-        { node: "Fetch", inputSample: [] },                              // no schema → authored
-        { node: "Fetch2", inputSample: [], expectedSchema: { type: "object" } }, // schema → scaffolded
+        { node: "Fetch", inputSample: [] },
+        { node: "Fetch2", inputSample: [], expectedSchema: { type: "object" } },
       ] },
     } as any;
     const prov = scenarioProvenance(exec);
@@ -882,14 +803,13 @@ describe("scenario check (checkScenarios) + listScenarioSlugs", () => {
     Object.fromEntries(Object.entries(scenarios).map(([slug, body]) => [`scenarios/${slug}.json`, JSON.stringify(body)])),
   );
   const good = { _decanterScenario: { fill: [{ node: "Enrich" }] }, data: { resultData: { runData: { Enrich: run([item({ ok: true })]) } } } };
-  const bad = { _decanterScenario: { fill: [{ node: "Enrich" }] }, data: { resultData: { runData: {} } } }; // Enrich unfilled
+  const bad = { _decanterScenario: { fill: [{ node: "Enrich" }] }, data: { resultData: { runData: {} } } };
 
   it("listScenarioSlugs returns the sorted slugs", () => {
     assert.deepEqual(listScenarioSlugs(withScenarios({ "b-two": good, "a-one": good })), ["a-one", "b-two"]);
     assert.deepEqual(listScenarioSlugs(scaffold({ "workflow.json": "{}" })), []);
   });
 
-  // --- Plan 66: say what the replay will THROW AWAY ---------------------------
   const multiOutput = (items: unknown[][]) => [{ data: { main: items } }];
 
   it("warns when a pin carries items on more than one output — `test` still truncates them", () => {
@@ -902,7 +822,6 @@ describe("scenario check (checkScenarios) + listScenarioSlugs", () => {
     });
     assert.equal(checkScenarios(dir, "branchy", log), 0, "structurally valid — this is a warning, not an error");
     assert.ok(warnings.some((w) => /"Webhook" has items on outputs 0, 1/.test(w)), `got: ${warnings.join(" | ")}`);
-    // The two paths differ since task 3 — saying "both drop it" would now be wrong.
     assert.ok(warnings.some((w) => /`preflight --simulate` replays all of them/.test(w)), "the sim replays extra outputs");
     assert.ok(warnings.some((w) => /`test` pins ONE items array per node/.test(w)), "the instance run is the one that truncates");
   });
@@ -919,7 +838,6 @@ describe("scenario check (checkScenarios) + listScenarioSlugs", () => {
     assert.equal(checkScenarios(dir, "reads", log), 0);
     assert.ok(warnings.some((w) => /code\/compute\.js calls \$\('Webhook'\)\.all\(1\)/.test(w)), `got: ${warnings.join(" | ")}`);
     assert.ok(warnings.some((w) => /this node emits nothing/.test(w)), "the consequence must be spelled out");
-    // This scenario has no items on output 1 at all, so neither path can answer.
     assert.ok(warnings.some((w) => /no items on output 1 either/.test(w)), `got: ${warnings.join(" | ")}`);
   });
 
@@ -953,8 +871,8 @@ describe("scenario check (checkScenarios) + listScenarioSlugs", () => {
     const dir = withScenarios({ good, bad });
     assert.equal(checkScenarios(dir, "good", log), 0);
     assert.equal(checkScenarios(dir, "bad", log), 1);
-    assert.equal(checkScenarios(dir, undefined, log), 1); // all: one bad
-    assert.equal(checkScenarios(scaffold({ "workflow.json": "{}" }), undefined, log), 0); // none → 0
+    assert.equal(checkScenarios(dir, undefined, log), 1);
+    assert.equal(checkScenarios(scaffold({ "workflow.json": "{}" }), undefined, log), 0);
   });
 });
 
@@ -969,18 +887,11 @@ describe("pinned binary data (Plan 94)", () => {
   const ref = (id: string) => ({ data: id.split(":")[0], mimeType: "text/plain", fileName: "a.txt", fileExtension: "txt", fileSize: "17 B", id });
   const binItem = (json: unknown, binary: Record<string, unknown>, i = 0) => ({ json, binary, pairedItem: { item: i } });
 
-  /** What a stand-in's Code body returns when the engine runs it. */
   const evalStandIn = (node: WorkflowNode) => new Function(String(node.parameters.jsCode))() as Array<Record<string, unknown>>;
 
-  /**
-   * The reference warning: one line naming node AND key AND saying `id`. Three
-   * at once, so the PII warning or a Plan 66 truncation warning about the same
-   * node cannot satisfy it — and the prose stays free to change.
-   */
   const refWarnings = (node: string, key: string) =>
     warnings.filter((w) => w.includes(node) && w.includes(key) && /\bid\b/.test(w));
 
-  // --- the stand-in keeps `binary` -------------------------------------------
   it("a pinned item's inline binary survives into the stand-in, byte-exact", async () => {
     const dir = scaffoldBase({
       Webhook: run([binItem({ body: { n: 21 } }, { attachment_0: inline })]),
@@ -1049,7 +960,6 @@ describe("pinned binary data (Plan 94)", () => {
     assert.deepEqual(extra[0].binary, { report: errFile }, "the extra-output stand-in dropped the captured binary");
   });
 
-  // --- the reference warning -------------------------------------------------
   const scenarioDir = (runData: Record<string, unknown>, settings?: Record<string, unknown>) => {
     const wf = baseWorkflow();
     if (settings) wf.settings = { ...wf.settings, ...settings };
@@ -1057,8 +967,6 @@ describe("pinned binary data (Plan 94)", () => {
       "workflow.json": JSON.stringify(wf),
       [`${SCENARIOS_DIR}/bin.json`]: JSON.stringify({
         id: "bin", _decanterScenario: { source: "capture", fill: [] },
-        // Both pinned nodes filled by default, so the Plan 65 readiness warning
-        // stays out of the way; each case overrides the node it is about.
         data: { resultData: { runData: { Webhook: run([item({ body: {} })]), Fetch: run([item({ status: "ok" })]), ...runData } } },
       }),
     });

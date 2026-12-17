@@ -1,14 +1,3 @@
-// Plan 89: the workflow-scoped REST verbs (`executions`, `backup`) need a
-// pulled workflow, and pulling needs the workflow opted into MCP. A user who
-// just built a workflow in the n8n UI hits that wall first, so every message on
-// it has to name the whole chain: pull it, and `pull` needs MCP access enabled.
-//
-// Driven through the real CLI as an async subprocess (a sync exec would
-// deadlock against the in-process mock) — the CLI process is the surface users
-// touch. The mock serves the public REST execution reads and makes MCP
-// unreachable by destroying every socket to it: the REST path must fail with
-// its local message and never open an MCP connection (its independence from
-// MCP is load-bearing — plan Notes).
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -23,12 +12,9 @@ import { ENABLE_MCP_HINT } from "../../lib/mcp.mts";
 const PROJECT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const CLI = path.join(PROJECT, "n8n-decanter.mts");
 const TMP = mkdtempSync(path.join(os.tmpdir(), "decanter-restprereq-"));
-/** A second sync dir with nothing pulled — pins the `nothing pulled yet` ending. */
 const EMPTY = mkdtempSync(path.join(os.tmpdir(), "decanter-restprereq-empty-"));
 
-/** The one seeded, pulled workflow — so `pulled workflows:` has an entry. */
 const PULLED = { id: "wfPulled1", name: "Order Sync", slug: "order-sync" };
-/** An execution that exists on the instance but belongs to an unpulled workflow. */
 const FOREIGN_EXEC = { id: "77", workflowId: "wfOther42" };
 
 let server: http.Server;
@@ -39,7 +25,6 @@ before(async () => {
   server = http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://x");
     if (url.pathname.startsWith("/mcp-server/")) {
-      // MCP unreachable: count the attempt, then drop the connection.
       mcpRequests++;
       req.socket.destroy();
       return;
@@ -66,10 +51,6 @@ before(async () => {
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
   host = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 
-  // Sync dir, per AGENTS.md "Verifying changes at the CLI surface". The pulled
-  // workflow is seeded by hand (state shape: lib/state.mts readState /
-  // listWorkflowRefs) rather than bootstrapped with `pull`, so MCP stays off
-  // for the whole suite and the request counter never has to be reset.
   for (const dir of [TMP, EMPTY]) {
     writeFileSync(path.join(dir, ".env"), `N8N_HOST=${host}\nN8N_MCP_TOKEN=test-mcp-token\nN8N_API_KEY=test\n`);
     writeFileSync(path.join(dir, "decanter.config.json"), JSON.stringify({ root: "./workflows", workflows: dir === TMP ? [PULLED.id] : [], commitOnPush: false, commitOnPull: false }));
@@ -92,7 +73,6 @@ after(async () => {
 
 beforeEach(() => { mcpRequests = 0; });
 
-/** Spawn any program in the sync dir; resolves with code + combined output. */
 function run(argv: string[], env?: NodeJS.ProcessEnv, cwd: string = TMP): Promise<{ code: number; out: string }> {
   return new Promise((resolve) => {
     execFile(argv[0], argv.slice(1), { cwd, env, timeout: 60_000 }, (err, stdout, stderr) => {
@@ -102,12 +82,6 @@ function run(argv: string[], env?: NodeJS.ProcessEnv, cwd: string = TMP): Promis
   });
 }
 
-/**
- * The CLI, with the mock's credentials in the child's env as well as `.env`:
- * `loadEnv` never overrides an inherited variable, so an operator's shell would
- * otherwise win. The two decanter knobs that would redirect auth or the sync
- * dir are dropped for the same reason.
- */
 async function cli(...args: string[]): Promise<{ code: number; out: string }> {
   return cliIn(TMP, ...args);
 }
@@ -118,12 +92,10 @@ async function cliIn(cwd: string, ...args: string[]): Promise<{ code: number; ou
   delete env.N8N_DECANTER_DIR;
   delete env.DEBUG;
   const r = await run([process.execPath, CLI, ...args], env, cwd);
-  // ANSI codes appear even when piped (Plan 11) — strip before matching.
   // biome-ignore lint/suspicious/noControlCharactersInRegex: matching ANSI escapes is the point
   return { code: r.code, out: r.out.replace(/\x1b\[[0-9;]*m/g, "") };
 }
 
-/** The chain: names pulling the workflow, and the MCP opt-in verbatim. */
 function assertChain(out: string): void {
   assert.match(out, /\bpull\b/, "tells the user to pull");
   assert.ok(out.includes(ENABLE_MCP_HINT), `names the MCP opt-in (ENABLE_MCP_HINT) — got:\n${out}`);
@@ -191,10 +163,6 @@ describe("REST verbs name the whole prerequisite chain (Plan 89)", () => {
     assert.equal(mcpRequests, 0, "the REST path opens no MCP connection");
   });
 
-  // Regression guard — green today, must stay green. For `pull`, no match means
-  // nothing on the instance matches (or the remote list failed), so "pull it
-  // first" would be wrong advice. Never assert a bare /pull/: "pulled
-  // workflows" and the "could not list remote workflows" warning contain it.
   it('pull "No Such Flow" (MCP unreachable): fails without telling the user to pull it first', async () => {
     const { code, out } = await cli("pull", "No Such Flow");
     assert.equal(code, 1);

@@ -1,20 +1,5 @@
-// Demo-GIF recorder — paste this whole file into the browser DevTools console
-// while viewing the homepage of the *served* site (dev or build; the site's
-// base is /n8n-decanter, so `npm run dev` at http://localhost:4321/n8n-decanter/
-// works too). It captures the two homepage demo cards frame-by-frame with
-// html2canvas-pro and encodes GIFs with gif.js, then downloads them.
-//
-// Output: terminal-demo.gif + agent-demo.gif in your Downloads folder — move
-// them to docs/ as docs/terminal-demo.gif and docs/agent-demo.gif.
-//
-// The demo animations are the source of truth (website/src/components/
-// TerminalDemo.astro + AgentDemo.astro); this only records them. `loopMs` must
-// equal each component's animation cycle — see README.md in this folder for the
-// current values and how to recompute them if you edit the frame/step timings.
-
-// Tweak if needed, then re-paste:
-const SCALE = 2;      // 2 = crisp/retina (bigger file); 1 = smaller/softer
-const INTERVAL = 0;   // ms between captures (0 = back-to-back)
+const SCALE = 2;
+const INTERVAL = 0;
 (async () => {
   const BASE = "/n8n-decanter/gifgen";
   const load = (src) =>
