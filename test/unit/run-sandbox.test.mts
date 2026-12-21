@@ -1,17 +1,3 @@
-// Plan 31 — `node run` executes the node body in a sandbox by default and only
-// with `--unsafe` in the CLI's own process. Every test drives the real CLI as a
-// subprocess (never imports lib/), because the boundary is a property of the
-// process the user runs, not of a function.
-//
-// The escape vectors are caught INSIDE the body and returned as data, so these
-// tests do not depend on the friendly boundary messages (that is
-// run-sandbox-errors.test.mts). Every vector asserts the specific failure
-// (a ReferenceError, `typeof … === "undefined"`, the import-lock error code),
-// never just "it threw" — `fetch("http://x")` rejects on DNS anyway.
-//
-// Most vectors have an `--unsafe` twin that asserts the capability IS there:
-// without it a vector that is "blocked" because the probe itself is broken
-// would read the same as one blocked by the sandbox.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -27,9 +13,7 @@ const BUILT_CLI = path.join(ROOT, "dist", "n8n-decanter.mjs");
 const TMP = mkdtempSync(path.join(os.tmpdir(), "decanter-run-sandbox-"));
 after(() => rmSync(TMP, { recursive: true, force: true }));
 
-/** The error code the import lock's resolve hook throws (contract). */
 const IMPORT_CODE = "ERR_DECANTER_SANDBOX_IMPORT";
-/** A variable only this test sets in the child's environment. */
 const HOST_VAR = "DECANTER_SANDBOX_TEST_VAR";
 
 interface Res {
@@ -38,7 +22,6 @@ interface Res {
   stderr: string;
 }
 
-/** Run the CLI (checkout layout unless `entry` says otherwise); never throws on a non-zero exit. */
 async function cli(args: string[], opts: { cwd?: string; env?: Record<string, string>; entry?: string } = {}): Promise<Res> {
   const env: Record<string, string | undefined> = { ...process.env, ...opts.env };
   delete env.N8N_DECANTER_DIR;
@@ -56,7 +39,6 @@ async function cli(args: string[], opts: { cwd?: string; env?: Record<string, st
   }
 }
 
-/** Write a file under TMP (creating directories) and return its absolute path. */
 function put(rel: string, content: string): string {
   const file = path.join(TMP, rel);
   mkdirSync(path.dirname(file), { recursive: true });
@@ -64,14 +46,12 @@ function put(rel: string, content: string): string {
   return file;
 }
 
-/** The JSON `node run` prints after its `returned N item(s):` line. */
 function printed(r: Res): unknown {
   const m = /returned \d+ items?:[^\n]*\n/.exec(r.stdout);
   assert.ok(m, `no "returned … item(s):" line (exit ${r.code}):\n${r.stdout}\n${r.stderr}`);
   return JSON.parse(r.stdout.slice(m.index + m[0].length));
 }
 
-/** The `json` of the single item a probe body returns. */
 function probeResult<T>(r: Res): T {
   assert.equal(r.code, 0, `probe run failed:\n${r.stdout}\n${r.stderr}`);
   const out = printed(r) as Array<{ json: T }>;
@@ -87,8 +67,6 @@ interface Outcome {
   msg?: string;
 }
 
-// `probe(key, f)` awaits f() inside the body and records either the type of
-// what it returned or the error's name/code/message. Shared by every probe body.
 const PROBE_PRELUDE = `
 const r = {};
 const probe = async (k, f) => {
@@ -103,7 +81,6 @@ interface Vector {
   key: string;
   expr: string;
   blocked: Blocked;
-  /** typeof the expression's value under --unsafe; absent = no twin. */
   unsafe?: string;
 }
 
@@ -118,7 +95,7 @@ const notDefined = (name: string): Blocked => ({ kind: "notDefined", name });
 const VECTORS: Vector[] = [
   { key: "process", expr: "process.pid", blocked: notDefined("process"), unsafe: "number" },
   { key: "globalThis.process", expr: "globalThis.process", blocked: { kind: "undefined" }, unsafe: "object" },
-  { key: "require", expr: "require", blocked: notDefined("require") }, // undefined in both modes (ESM) — no twin
+  { key: "require", expr: "require", blocked: notDefined("require") },
   { key: "eval", expr: 'eval("process").pid', blocked: notDefined("process"), unsafe: "number" },
   { key: "this.constructor.constructor", expr: 'this.constructor.constructor("return process")().pid', blocked: notDefined("process"), unsafe: "number" },
   { key: "$input.all.constructor.constructor", expr: '$input.all.constructor.constructor("return process")().pid', blocked: notDefined("process"), unsafe: "number" },
@@ -132,25 +109,18 @@ const VECTORS: Vector[] = [
   { key: "import luxon", expr: 'import("luxon").then((m) => m.DateTime)', blocked: { kind: "import" }, unsafe: "function" },
   { key: "import jmespath", expr: 'import("jmespath").then((m) => m.search)', blocked: { kind: "import" }, unsafe: "function" },
   { key: "import ./run.mts", expr: 'import("./run.mts").then((m) => m.runNode)', blocked: { kind: "import" }, unsafe: "function" },
-  // lib/globals.mts may not exist (it does not today): blocked by the lock
-  // either way, and under --unsafe "not found" proves nothing — no twin.
   { key: "import ./globals.mts", expr: 'import("./globals.mts")', blocked: { kind: "import" } },
 ];
 
-// I/O- or channel-carrying web globals. `fetch`/`process`/`require` ride
-// along so one typeof table answers the whole "is it there" question.
 const TYPEOF_NAMES = [
   "fetch", "WebSocket", "EventSource", "BroadcastChannel", "MessageChannel", "MessagePort",
   "Request", "Response", "Headers", "navigator", "localStorage", "sessionStorage", "Worker",
   "process", "require", "FormData",
 ];
-// Pure globals the allowlist keeps (n8n's runner has them too): a scrub that
-// deleted these would pass every escape test and break real nodes.
 const PRESENT_NAMES = [
   "Buffer", "setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval", "clearImmediate",
   "queueMicrotask", "URL", "TextEncoder", "TextDecoder", "structuredClone", "crypto", "atob", "btoa", "AbortController",
 ];
-/** typeof each under --unsafe (only the ones the brief pins). */
 const TYPEOF_UNSAFE: Record<string, string> = { fetch: "function", WebSocket: "function", process: "object" };
 
 const VECTOR_BODY =
@@ -158,7 +128,6 @@ const VECTOR_BODY =
   VECTORS.map((v) => `await probe(${JSON.stringify(v.key)}, () => (${v.expr}));`).join("\n") +
   `\nr.types = { ${TYPEOF_NAMES.map((n) => `${JSON.stringify(n)}: typeof ${n}`).join(", ")} };\n` +
   `r.present = { ${PRESENT_NAMES.map((n) => `${JSON.stringify(n)}: typeof ${n}`).join(", ")} };\n` +
-  // --unsafe must really be in-process; refused in the sandbox (already a vector)
   'r.isMainThread = await import("node:worker_threads").then((m) => m.isMainThread, () => "refused");\n' +
   "return [{ json: r }];\n";
 
@@ -255,12 +224,6 @@ describe("node run: per-item mode goes through the boundary", () => {
   });
 });
 
-// BFS over own keys, symbols, getter results and prototypes, from globalThis,
-// the injected globals, timer handles, performance, crypto and whatever
-// util.inspect hands a custom-inspect method during console.log. It stops at
-// the first hit: the sandboxed run must walk everything and find nothing; the
-// --unsafe control only needs one (and stopping early keeps it from calling
-// getters like process.stdin that would hold the CLI open).
 const WALK_BODY = `
 const HITS = ["dlopen", "binding", "getBuiltinModule", "_load", "reallyExit", "postMessage"];
 const captured = [];
@@ -310,7 +273,6 @@ describe("node run: nothing host-capable is reachable from the body", () => {
     const file = put("walk/walk.js", WALK_BODY);
     const w = probeResult<WalkResult>(await cli(["node", "run", file]));
     assert.deepEqual(w.hits, [], `reachable from the sandboxed body: ${w.hits.join(", ")}`);
-    // a walk that visited nothing would also find nothing — make "off" readable
     assert.ok(w.visited > 200, `the walk must actually walk (visited ${w.visited})`);
     assert.ok(w.captured >= 1, "console.log must have called the custom inspect method, so its arguments were walked");
     assert.equal(w.consoleStdout, "undefined", "the injected console carries no stream internals (console._stdout)");
@@ -323,12 +285,6 @@ describe("node run: nothing host-capable is reachable from the body", () => {
   });
 });
 
-// A stack-trace hook + CallSite.getFunction()/getThis(): a sloppy frame would
-// hand the body a runner function or a worker-internal `this`. Every function
-// the body owns carries MARK in its source; `function unmarked` is a deliberate
-// positive control — the hook must see exactly that one and nothing else, which
-// proves the hook fires and the detection works.
-//
 // The hook is installed by REBINDING the global `Error` to a subclass that owns
 // `prepareStackTrace`, not by assigning `Error.prepareStackTrace`: the sandbox
 // freezes the built-in `Error`, so that assignment is a no-op there (Plan 31
@@ -370,8 +326,6 @@ describe("node run: stack-trace hooks see only the body's own frames", () => {
     const file = put(
       "stack/throw.js",
       STACK_PRELUDE +
-        // the boundary reads `message` after the body has thrown: the getter
-        // takes a stack from there and reports everything seen so far
         'const boom = { get message() { /*SBX-OWN-MARK*/ new Error().stack; return "SEEN:" + JSON.stringify(bad); } };\nown.add(boom);\nthrow boom;\n',
     );
     const r = await cli(["node", "run", file]);
@@ -400,36 +354,14 @@ describe("node run: stack-trace hooks see only the body's own frames", () => {
   });
 
   it("after the body returns a circular value", async () => {
-    // `probe` comes before `self`, so the serializer calls the getter before
-    // it meets the cycle
     const file = put("stack/circular.js", STACK_PRELUDE + "const o = { own: true, get probe() { /*SBX-OWN-MARK*/ new Error().stack; return 1; } };\no.self = o;\nown.add(o);\nreturn [{ json: o }];\n");
     const r = await cli(["node", "run", file]);
     const all = r.stdout + r.stderr;
-    // the exit code and message for a circular value belong to the
-    // JSON-refusal tests; here only what the hook could see matters
     assert.match(all, /CONTROL fn:unmarked/, "the hook's console line must reach the output (proves the channel works)");
     assert.doesNotMatch(all, /LEAK /, "a frame outside the body's own code was visible after the body returned");
   });
 });
 
-// The body tries to patch what the boundary may call after it returns. Since
-// Plan 31 Task 8 the sandbox freezes every shared built-in before the body
-// runs, so each attempt must be REFUSED (a TypeError from defineProperty) — a
-// refused patch can never receive a worker internal. Every attempt is caught
-// and counted, and its label lands in `applied` or `refused`; the floor on
-// `attempts` keeps a probe that silently skipped its targets from passing.
-//
-// What stays patchable is the per-run value the body returns: an own `toJSON`
-// and own `name`/`message` accessors on it (the override names an error path
-// reads and assigns). Those stay live probes: each checks its `this` and
-// arguments, and a worker internal shows up as an object with `postMessage`
-// (parentPort, a MessagePort) or `dlopen`/`binding` (process). A leak prints a
-// `LEAK …` line through the injected console AND throws, so a boundary that
-// swallows the console line still fails the exit-code / output assertion.
-//
-// A patch that DOES apply is restored at once, before any other code runs:
-// under --unsafe the body shares the CLI's own realm, where the attempts are
-// expected to apply and only prove the probe can tell applied from refused.
 const PATCH_BODY = `
 const patch = (function () {
   "use strict";
@@ -517,7 +449,6 @@ interface PatchResult {
   viaToJSON: boolean;
 }
 
-/** Fewer attempts than the body's target list means the probe skipped targets. 26 accessors + 3 EventTarget + 3 Function + 16 String + 5 RegExp + 2 JSON + 15 Array + 3 Promise. */
 const PATCH_ATTEMPTS = 73;
 
 describe("node run: post-body code ignores built-ins the body patched", () => {
@@ -527,8 +458,6 @@ describe("node run: post-body code ignores built-ins the body patched", () => {
     const all = r.stdout + r.stderr;
     assert.doesNotMatch(all, /LEAK /, "a patched value received a worker internal");
     const res = probeResult<PatchResult>(r);
-    // etp: EventTarget.prototype was reached — false would mean the
-    // EventTarget vector silently went unchecked
     assert.deepEqual({ ok: res.ok, list: res.list, etp: res.etp, viaToJSON: res.viaToJSON }, { ok: 1, list: [2, 4, 6], etp: true, viaToJSON: true });
     const p = res.patches;
     assert.equal(p.attempts, PATCH_ATTEMPTS, `the body attempted ${p.attempts} patches`);
@@ -600,7 +529,6 @@ describe("node run: pure logic prints byte-identical stdout in both modes", () =
       assert.match(sandboxed.stdout, c.expect);
       assert.equal(sandboxed.stdout, unsafe.stdout, "stdout must be byte-identical between the sandbox and --unsafe");
       if (c.node === "log.js") {
-        // console.error goes to stderr in both modes, never onto stdout
         for (const r of [sandboxed, unsafe]) {
           assert.match(r.stderr, /to-stderr/);
           assert.doesNotMatch(r.stdout, /to-stderr/);
@@ -612,18 +540,9 @@ describe("node run: pure logic prints byte-identical stdout in both modes", () =
 });
 
 describe("node run: large piped output survives a slow reader", () => {
-  // A test agent reported `node run --unsafe` cutting piped stdout off at
-  // exactly 65536 bytes — Linux's default pipe-buffer capacity, the classic
-  // symptom of a process exiting before an async pipe write drains. Extensive
-  // manual reproduction (up to 5.4 MB, both modes, real pipes, a deliberately
-  // paused reader to force backpressure) never reproduced it: `runNode`
-  // never calls `process.exit()`, so Node's normal shutdown already waits
-  // for pending writes. This guards that property against a future
-  // regression (e.g. an added `process.exit()` for faster CLI teardown).
   const ITEMS = 6000; // JSON well past one 64 KB pipe buffer
   const file = (() => put("large/big.js", `return Array.from({ length: ${ITEMS} }, (_, i) => ({ id: i, text: "x".repeat(50) }));\n`))();
 
-  /** Spawn over a real pipe; stdout is left unread for a beat so the OS pipe buffer fills and the writer hits backpressure before any byte is drained. */
   function runWithDelayedRead(args: string[]): Promise<Res> {
     return new Promise((resolve, reject) => {
       const env = { ...process.env };
@@ -720,8 +639,6 @@ describe("node run: a bundled node (Plan 24)", () => {
 
 describe("node run: the built layout (dist/)", () => {
   before(async () => {
-    // writes the gitignored dist/ — the npm package ships compiled .mjs, and a
-    // worker entry named with a literal .mts would break every npm user
     await execFileP("npm", ["run", "build"], { cwd: ROOT, encoding: "utf8", timeout: 300_000 });
   });
 

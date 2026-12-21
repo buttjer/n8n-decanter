@@ -1,8 +1,3 @@
-// Unit tests for the lifecycle branch logic (lib/lifecycle.mts, Plan 32):
-// publish/unpublish ride a stubbed McpClient — no HTTP server, no fs
-// watchers. (The other lifecycle verbs are gone: the REST delete/duplicate
-// died in Plan 33, and create/archive/rename retired with the structure-verb
-// removal — those acts go through n8n's MCP, `pull` reconciles.)
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { publishWorkflow, unpublishWorkflow } from "../../lib/lifecycle.mts";
@@ -11,7 +6,6 @@ import type { Log, Workflow } from "../../lib/types.mts";
 
 const wf = (over: Partial<Workflow> = {}): Workflow => ({ id: "wf1", name: "Demo", nodes: [], connections: {}, ...over });
 
-/** A stub McpClient that serves one workflow and records lifecycle tool calls. */
 function stubMcp(remote: Workflow) {
   const calls: string[] = [];
   const mcp = {
@@ -82,10 +76,6 @@ describe("unpublishWorkflow", () => {
   });
 });
 
-// --- Plan 64 task 3b: the go-live gate ---------------------------------------
-// `publish` scans the draft it ALREADY read, not the repo folder. That choice is
-// what these tests pin: the finding must come from the instance, so a stale or
-// absent local mirror can neither hide a break nor invent one.
 const codeNode = (name: string, jsCode: string) => ({ id: `c-${name}`, name, type: "n8n-nodes-base.code", parameters: { jsCode } });
 const setNode = (name: string, value: string) => ({ id: `s-${name}`, name, type: "n8n-nodes-base.set", parameters: { value } });
 
@@ -130,8 +120,6 @@ describe("publishWorkflow — dangling-ref gate", () => {
   });
 
   it("ignores a //@file: placeholder — locally that is not the source", async () => {
-    // The gate reads the instance, where jsCode is inline. A placeholder can
-    // only reach it via a hand-mangled draft; it must not be scanned as code.
     const { mcp, calls } = stubMcp(wf({ versionId: "v2", activeVersionId: null, nodes: [codeNode("Transform", "//@file:code/transform.js")] as any }));
     const { log } = capturingLog();
     await publishWorkflow(mcp, "wf1", log);

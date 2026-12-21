@@ -1,7 +1,3 @@
-// Unit tests for the MCP push path (lib/push.mts, Plan 32): a temp pulled
-// folder + a stubbed McpClient (callTool only) — no HTTP server. Covers the
-// per-node drift guard (the only guard left), name-addressing by fresh remote
-// read, silent re-baselining, and the untracked/deleted node paths.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -22,7 +18,6 @@ function capturingLog(): { log: Log; lines: string[] } {
   return { log: { info: push("info"), ok: push("ok"), warn: push("warn"), error: push("error") }, lines };
 }
 
-/** A stub McpClient backed by one mutable remote workflow. */
 function stubMcp(remote: Workflow) {
   const updates: any[][] = [];
   const mcp = {
@@ -48,7 +43,6 @@ function stubMcp(remote: Workflow) {
   return { mcp, updates };
 }
 
-/** A pulled folder for wf1 with two synced JS nodes (Alpha → alpha.js, Beta → beta.js). */
 function seedFolder(root: string): string {
   const dir = path.join(root, "test-flow");
   mkdirSync(path.join(dir, "code"), { recursive: true });
@@ -104,7 +98,6 @@ describe("pushWorkflow (MCP)", () => {
     const r = root();
     const dir = seedFolder(r);
     const remote = remoteWorkflow();
-    // n2 was renamed remotely (id stays) — the op must use the new name
     remote.nodes[1].name = "Alpha Renamed";
     const { mcp, updates } = stubMcp(remote);
     writeFileSync(path.join(dir, "code", "alpha.js"), CODE_A + "// edit\n");
@@ -115,7 +108,6 @@ describe("pushWorkflow (MCP)", () => {
     assert.deepEqual(Object.keys(updates[0][0].parameters), ["jsCode"], "jsCode-only merge write");
     assert.equal(updates[0][0].nodeName, "Alpha Renamed");
     assert.equal(remote.nodes[1].parameters.mode, "runOnceForAllItems", "sibling params survive the merge");
-    // hashes recorded from the confirming read
     const state = JSON.parse(readFileSync(path.join(dir, ".decanter.json"), "utf8"));
     assert.equal(state.nodes.n2.lastPushedHash, sha256(CODE_A + "// edit\n"));
     assert.equal(state.nodes.n2.name, "Alpha Renamed", "cached node name refreshed");
@@ -135,8 +127,6 @@ describe("pushWorkflow (MCP)", () => {
     assert.equal(remote.nodes[2].parameters.jsCode, CODE_B, "--force restored the local body");
   });
 
-  // Plan 29: the picker's force-retry offer keys on the TYPE, so the drift
-  // guard — the one gate --force bypasses — must be the one throwing it.
   it("marks the drift abort ForceableError; the compliance guard stays a plain Error", async () => {
     const r = root();
     const dir = seedFolder(r);
@@ -148,8 +138,6 @@ describe("pushWorkflow (MCP)", () => {
       assert.ok(err instanceof ForceableError, `drift abort must be forceable, got ${err.name}`);
       return true;
     });
-    // inline jsCode in the snapshot is a layout violation: --force can't fix it,
-    // so it must NOT be forceable
     const snapshot = JSON.parse(readFileSync(path.join(dir, "workflow.json"), "utf8"));
     snapshot.nodes[1].parameters.jsCode = "return [];\n";
     writeFileSync(path.join(dir, "workflow.json"), JSON.stringify(snapshot, null, 2));
@@ -164,7 +152,6 @@ describe("pushWorkflow (MCP)", () => {
     const r = root();
     const dir = seedFolder(r);
     const remote = remoteWorkflow();
-    // stale lastPushedHash, but remote already equals local — not drift
     const state = JSON.parse(readFileSync(path.join(dir, ".decanter.json"), "utf8"));
     state.nodes.n3.lastPushedHash = sha256("something else entirely");
     writeFileSync(path.join(dir, ".decanter.json"), JSON.stringify(state, null, 2));
@@ -180,7 +167,7 @@ describe("pushWorkflow (MCP)", () => {
     const r = root();
     const dir = seedFolder(r);
     const remote = remoteWorkflow();
-    remote.nodes = remote.nodes.filter((n) => n.id !== "n3"); // Beta deleted remotely
+    remote.nodes = remote.nodes.filter((n) => n.id !== "n3");
     remote.nodes.push({ id: "n9", name: "Fresh", type: "n8n-nodes-base.code", parameters: { jsCode: "return 1;\n" } });
     const { mcp } = stubMcp(remote);
     writeFileSync(path.join(dir, "code", "alpha.js"), CODE_A + "// edit\n");
@@ -204,20 +191,12 @@ describe("pushWorkflow (MCP)", () => {
   });
 });
 
-// Plan 24: a `.js` node with a top-level import is bundled on push like a
-// `.ts` node (line-1 marker, path ending `.js`); one without stays verbatim.
-// The marker reconciliation is keyed on what the BUILD produced, not on the
-// file extension, and a push that flips a `.js` node's management says so.
 const HELPER_JS = "export function cents(n) {\n  return Math.round(n * 100);\n}\n";
 const IMPORTING_JS = 'import { cents } from "../../shared/money";\n\nreturn [{ json: { total: cents(1.5) } }];\n';
 const PLAIN_BODY = "return [{ json: { total: 150 } }];\n";
 const NOW_IMPORTS = "info Compute: code/compute.js now imports — bundled on push, one-way from here (pull no longer overwrites it)";
 const NO_IMPORTS = "info Compute: code/compute.js has no imports any more — pushed verbatim, two-way again";
 
-/**
- * A sync dir (decanter.config.json at `root` — bundling finds its root by it)
- * with `shared/money.js` and one tracked Code node Compute → `code/<file>`.
- */
 function seedSyncDir(root: string, file: string, source: string, lastPushedHash: string): string {
   writeFileSync(path.join(root, "decanter.config.json"), JSON.stringify({ root: "." }));
   mkdirSync(path.join(root, "shared"), { recursive: true });
@@ -248,11 +227,6 @@ const computeRemote = (jsCode: string): Workflow => ({
   ],
 });
 
-/**
- * `stubMcp`, with `afterUpdate` run once per successful `update_workflow` —
- * to simulate a server that normalizes the stored code, or (by throwing
- * before the write) a write that fails.
- */
 function stubMcpWith(remote: Workflow, hooks: { beforeUpdate?: () => void; afterUpdate?: () => void }) {
   const stub = stubMcp(remote);
   const inner = stub.mcp.callTool.bind(stub.mcp);
@@ -265,7 +239,6 @@ function stubMcpWith(remote: Workflow, hooks: { beforeUpdate?: () => void; after
   return stub;
 }
 
-/** The compiled body (marker stripped) push would write for `file`. */
 async function builtBody(dir: string, file: string): Promise<string> {
   return splitMarker((await buildNodeCode(dir, file)).jsCode).body;
 }
@@ -280,8 +253,6 @@ describe("pushWorkflow — bundled .js nodes (Plan 24)", () => {
 
   it("buildNodeCode: a .js node without a top-level import stays verbatim, byte-identical", async () => {
     const r = root();
-    // import-shaped text that is NOT a static import: a JSDoc type, a comment,
-    // a dynamic import() — none of them makes the node managed
     const src = "/** @typedef {import('../../shared/money').Cents} Cents */\n// import { cents } from \"../../shared/money\";\nconst m = await import(\"node:path\").catch(() => null);\nreturn [{ json: { ok: m === null } }];\n";
     const dir = seedSyncDir(r, "code/compute.js", src, sha256(src));
     const built = await buildNodeCode(dir, "code/compute.js");
@@ -331,7 +302,6 @@ describe("pushWorkflow — bundled .js nodes (Plan 24)", () => {
 
   it("import removed from a bundled .js: one op that clears the marker, and the \"has no imports any more\" note", async () => {
     const r = root();
-    // the raw file now equals the remote body byte-for-byte; only the marker differs
     seedSyncDir(r, "code/compute.js", PLAIN_BODY, sha256(PLAIN_BODY));
     const remote = computeRemote(withMarker(PLAIN_BODY, { sourcePath: "test-flow/code/compute.js" }).jsCode);
     const { mcp, updates } = stubMcp(remote);
@@ -418,7 +388,6 @@ describe("pushWorkflow — bundled .js nodes (Plan 24)", () => {
     const state = JSON.parse(readFileSync(path.join(dir, ".decanter.json"), "utf8"));
     state.nodes.c.lastPushedHash = sha256(body);
     writeFileSync(path.join(dir, ".decanter.json"), JSON.stringify(state, null, 2));
-    // markerless remote with the compiled body: only the marker is missing
     const { mcp, updates } = stubMcp(computeRemote(body));
     const { log, lines } = capturingLog();
     await pushWorkflow(mcp, r, "wf1", {}, log);

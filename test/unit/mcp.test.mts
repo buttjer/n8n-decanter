@@ -1,7 +1,3 @@
-// Unit tests for the MCP client + auth plumbing (lib/mcp.mts, Plan 32):
-// envelope/SSE parsing, session id echo, error normalization, auth
-// resolution precedence, and the OAuth refresh-rotation persistence — all
-// against a tiny in-process node:http server (no real n8n).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync as fsWriteFileSync } from "node:fs";
@@ -36,7 +32,6 @@ function capturingLog(): { log: Log; lines: string[] } {
   return { log: { info: push("info"), ok: push("ok"), warn: push("warn"), error: push("error") }, lines };
 }
 
-/** A scripted MCP server: `handler` maps a tool name to its result envelope. */
 async function mcpServer(opts: {
   token?: string;
   sse?: boolean;
@@ -176,7 +171,6 @@ describe("McpClient.callTool", () => {
 });
 
 describe("callToolByAnyName (#327: tools n8n renamed in 2.34)", () => {
-  /** A client whose server knows `known` and answers every other name the way `miss` says. */
   function server(known: string, miss: (name: string) => Error) {
     const calls: string[] = [];
     const mcp = {
@@ -270,16 +264,11 @@ describe("resolveMcpAuth", () => {
     assert.match(lines.join("\n"), /minted for http:\/\/h, not http:\/\/other/);
   });
 
-  // Plan 92. Upstream mode is not a fallback for "nothing else was found" — it
-  // is a decision, so it is read FIRST. A token left in the environment must
-  // not quietly become a header the proxy then appends to.
   it("upstream mode wins over BOTH a token and a matching auth file, and says so", () => {
     writeAuthFile(dir, { host: "http://h", clientId: "c", refreshToken: "r" });
     process.env.N8N_MCP_TOKEN = "envtok";
     const { log, lines } = capturingLog();
     assert.deepEqual(resolveMcpAuth(dir, "http://h", log, "upstream"), { kind: "upstream" });
-    // An ignored secret has to READ as ignored, or it looks live to whoever
-    // finds it next and gets rotated on a schedule nothing depends on.
     assert.match(lines.join("\n"), /N8N_MCP_TOKEN and \.decanter-auth\.json/);
     assert.match(lines.join("\n"), /ignoring/);
   });
@@ -308,8 +297,6 @@ describe("resolveMcpAuth", () => {
     let main: string;
     let worktree: string;
     beforeEach(() => {
-      // A real repo + `git worktree add`, not a hand-built pointer: the whole
-      // resolver rests on git's own on-disk layout.
       main = path.join(TMP, `wt-main-${seq++}`);
       mkdirSync(path.join(main, "flows"), { recursive: true });
       const git = (...args: string[]) => execFileSync("git", args, { cwd: main, stdio: "ignore" });
@@ -329,8 +316,6 @@ describe("resolveMcpAuth", () => {
       const auth = resolveMcpAuth(path.join(worktree, "flows"), "http://h", log);
 
       assert.equal(auth?.kind, "oauth");
-      // The persist target is what keeps the single-use rotating token
-      // single-writer — a copy in the worktree would fork the token chain.
       assert.equal(auth?.kind === "oauth" && auth.file, authFilePath(path.join(main, "flows")));
       assert.match(lines.join("\n"), /using the main checkout's copy/);
     });
@@ -343,7 +328,6 @@ describe("resolveMcpAuth", () => {
 
       assert.equal(auth?.kind === "oauth" && auth.data.clientId, "local");
       assert.equal(auth?.kind === "oauth" && auth.file, authFilePath(path.join(worktree, "flows")));
-      // Nothing borrowed, so nothing to report.
       assert.equal(lines.length, 0, `expected no log lines, got: ${lines.join("\n")}`);
     });
 
@@ -357,7 +341,6 @@ describe("resolveMcpAuth", () => {
 
 describe("OAuth refresh rotation", () => {
   it("refreshes an expired access token, persists the ROTATED refresh token, and retries", async () => {
-    // token endpoint state: refresh "r1" is valid once, rotates to "r2"
     let tokenCalls = 0;
     const srv = await mcpServer({
       token: "fresh-access",
@@ -395,7 +378,6 @@ describe("OAuth refresh rotation", () => {
     const dir = path.join(TMP, "rotate");
     mkdirSync(dir, { recursive: true });
     try {
-      // expired access token on disk forces a refresh before the first call
       writeAuthFile(dir, { host: srv.host, clientId: "c1", refreshToken: "r1", accessToken: "stale", accessTokenExpiresAt: "2000-01-01T00:00:00.000Z" });
       const auth = resolveMcpAuth(dir, srv.host)!;
       const mcp = new McpClient({ host: srv.host, auth });
@@ -405,7 +387,6 @@ describe("OAuth refresh rotation", () => {
       const persisted = readAuthFile(dir)!;
       assert.equal(persisted.refreshToken, "r2", "rotated refresh token persisted immediately");
       assert.equal(persisted.accessToken, "fresh-access");
-      // a second client run reuses the cached access token — no extra refresh
       const mcp2 = new McpClient({ host: srv.host, auth: resolveMcpAuth(dir, srv.host)! });
       await mcp2.callTool("probe", {});
       assert.equal(tokenCalls, 1, "cached access token reused across runs");
@@ -445,7 +426,6 @@ describe("OAuth refresh rotation", () => {
   });
 });
 
-/** OAuth discovery + token endpoint scaffold for the race/backoff suites. */
 function oauthEndpoints(handleToken: (params: URLSearchParams, res: http.ServerResponse) => void) {
   return (req: http.IncomingMessage, res: http.ServerResponse): boolean => {
     if (req.url === "/.well-known/oauth-authorization-server") {
@@ -477,17 +457,6 @@ const denyGrant = (res: http.ServerResponse): void =>
 
 describe("refresh-token race (Plan 33 HIGH fix)", () => {
   it("two callTool()s racing a refresh AFTER the shared handshake share ONE redemption (pins #refreshInFlight)", async () => {
-    // The trap the old version fell into: both callers serialize through the
-    // shared #ensureInitialized() handshake, so a refresh triggered while
-    // handshaking happens once, serially — the test then passes even with the
-    // mutex removed. To exercise the IN-PROCESS mutex specifically, the two
-    // tools/call requests must both need a fresh token while genuinely in
-    // flight together. This bespoke server accepts the stale cached token for
-    // `initialize` (so the handshake completes without a refresh) but 401s it
-    // for `tools/call`, accepting only the refreshed one — so both concurrent
-    // tools/call hit forceRefresh at the same instant. Without the mutex, both
-    // #refresh run to the token fetch with the same r1 and the second
-    // double-spends it (invalid_grant) → tokenCalls reaches 2.
     let tokenCalls = 0;
     const server = http.createServer((req, res) => {
       if (req.url === "/.well-known/oauth-authorization-server") {
@@ -506,11 +475,9 @@ describe("refresh-token race (Plan 33 HIGH fix)", () => {
         }
         const msg = JSON.parse(body);
         if (msg.method === "initialize") {
-          // handshake succeeds with WHATEVER token — no refresh triggered here
           return void res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "s1" }).end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
         }
         if (String(msg.method).startsWith("notifications/")) return void res.writeHead(202).end();
-        // tools/call: only the refreshed token is accepted — the stale cached one 401s
         if (req.headers.authorization !== "Bearer refreshed") return void res.writeHead(401).end("stale");
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: '{"ok":true}' }] } }));
       });
@@ -520,7 +487,6 @@ describe("refresh-token race (Plan 33 HIGH fix)", () => {
     const dir = path.join(TMP, "race-post-handshake");
     mkdirSync(dir, { recursive: true });
     try {
-      // cached token valid by timestamp → the handshake reuses it (no refresh)
       writeAuthFile(dir, {
         host, clientId: "c1", refreshToken: "r1",
         accessToken: "stale-but-timestamp-valid", accessTokenExpiresAt: new Date(Date.now() + 3_000_000).toISOString(),
@@ -537,10 +503,6 @@ describe("refresh-token race (Plan 33 HIGH fix)", () => {
   });
 
   it("a lost cross-process race (invalid_grant) recovers by re-reading the winner's auth file", async () => {
-    // The "winner" (another decanter process) redeemed r1 first: when OUR
-    // redeem of r1 arrives, the server rewrites the auth file with the
-    // winner's fresh state (r2 + valid access token), then answers
-    // invalid_grant — exactly the race timing.
     const dir = path.join(TMP, "race-lost");
     mkdirSync(dir, { recursive: true });
     let tokenCalls = 0;
@@ -572,7 +534,7 @@ describe("refresh-token race (Plan 33 HIGH fix)", () => {
   it("401 on a timestamp-valid cached token forces exactly one refresh, then succeeds", async () => {
     let tokenCalls = 0;
     const srv = await mcpServer({
-      token: "fresh-access", // the server only accepts the refreshed token — the cached one 401s
+      token: "fresh-access",
       tool: () => ({ content: [{ type: "text", text: '{"ok":true}' }] }),
       onRequest: oauthEndpoints((params, res) => {
         tokenCalls++;
@@ -598,7 +560,7 @@ describe("refresh-token race (Plan 33 HIGH fix)", () => {
 
   it("a refresh response WITHOUT a rotated refresh_token keeps the old one instead of persisting 'undefined'", async () => {
     const srv = await mcpServer({
-      onRequest: oauthEndpoints((_params, res) => grant(res, "acc-1")), // no refresh_token in the response
+      onRequest: oauthEndpoints((_params, res) => grant(res, "acc-1")),
     });
     try {
       const tokens = await refreshAccessToken(srv.host, "c1", "keep-me", 5000);
@@ -627,7 +589,7 @@ describe("429 backoff", () => {
           if (String(msg.method).startsWith("notifications/")) return void res.writeHead(202).end();
           attempts++;
           if (attempts === 1) return void res.writeHead(429, { "retry-after": "7200" }).end("later"); // bogus-huge header → capped at n8n's real 5-min window
-          if (attempts <= 6) return void res.writeHead(429).end("later"); // no header → exponential
+          if (attempts <= 6) return void res.writeHead(429).end("later");
           res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "{}" }] } }));
         });
         return true;
@@ -636,7 +598,6 @@ describe("429 backoff", () => {
     const delays: number[] = [];
     try {
       const mcp = new McpClient({ host: srv.host, auth: { kind: "bearer", token: "x" }, sleep: async (ms) => void delays.push(ms) });
-      // 5 retries after the first 429 → attempts 2..6 are still 429 → the 6th response ends the loop as an error
       await assert.rejects(mcp.callTool("probe", {}), /MCP tools\/call failed: 429/);
       assert.equal(attempts, 6, "1 initial + 5 retries");
       assert.deepEqual(delays, [310_000, 2000, 4000, 8000, 8000], "Retry-After capped at n8n's verified 5-min window (+margin), then exponential over the TOTAL retry count (capped at 8s)");
@@ -659,7 +620,6 @@ describe("429 backoff", () => {
         req.on("end", () => {
           const msg = JSON.parse(body);
           if (msg.method !== "tools/call") {
-            // let the handshake through untouched
             if (msg.method === "initialize") return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
             return void res.writeHead(202).end();
           }
@@ -681,14 +641,11 @@ describe("429 backoff", () => {
   });
 });
 
-// Plan 87 — the OAuth endpoints had no 429 backoff and one error message for
-// every failure, so n8n merely throttling a refresh reached the user as a dead
-// session, with advice that could only end in deleting good credentials.
 describe("token-endpoint 429 backoff (Plan 87)", () => {
   it("retries a throttled refresh on the injected sleep and says nothing about an expired session", async () => {
     let tokenCalls = 0;
     const srv = await mcpServer({
-      token: "fresh-access", // only the refreshed token is accepted
+      token: "fresh-access",
       tool: () => ({ content: [{ type: "text", text: '{"ok":true}' }] }),
       onRequest: oauthEndpoints((params, res) => {
         tokenCalls++;
@@ -772,7 +729,6 @@ describe("token-endpoint 429 backoff (Plan 87)", () => {
 });
 
 describe("refresh failures are diagnosed apart (Plan 87)", () => {
-  /** One refresh against a token endpoint that answers `respond`. */
   async function refreshAgainst(respond: (res: http.ServerResponse) => void): Promise<Error> {
     const srv = await mcpServer({ onRequest: oauthEndpoints((_p, res) => respond(res)) });
     try {
@@ -786,8 +742,6 @@ describe("refresh failures are diagnosed apart (Plan 87)", () => {
     const err = await refreshAgainst(denyGrant);
     assert.match(err.message, /session expired/, err.message);
     assert.match(err.message, /spent or was revoked/, err.message);
-    // The plan in one assertion: a BARE `init` reuses the same dead file, so
-    // the command in the message has to be the one that re-consents.
     assert.match(err.message, /n8n-decanter init --reauth/, err.message);
     assert.ok(!/n8n-decanter init(?! --reauth)/.test(err.message), `the dead-end advice must be gone: ${err.message}`);
   });
@@ -872,7 +826,6 @@ describe("client resilience", () => {
             return void res.writeHead(200, { "content-type": "application/json", "mcp-session-id": session }).end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }));
           }
           if (String(msg.method).startsWith("notifications/")) return void res.writeHead(202).end();
-          // a dropped session: the server 404s the stale session id once
           if (dropped && req.headers["mcp-session-id"] === "sess-1") {
             return void res.writeHead(404).end("session not found");
           }
@@ -883,9 +836,9 @@ describe("client resilience", () => {
     });
     try {
       const mcp = new McpClient({ host: srv.host, auth: { kind: "bearer", token: "x" } });
-      await mcp.callTool("probe", {}); // establishes sess-1
+      await mcp.callTool("probe", {});
       dropped = true;
-      session = "sess-2"; // the re-handshake mints a new session
+      session = "sess-2";
       const out = await mcp.callTool<{ ok: boolean }>("probe", {});
       assert.equal(out.ok, true, "one transparent re-initialize instead of the 404 error");
     } finally {
@@ -976,12 +929,6 @@ describe("#rpc edge branches", () => {
 });
 
 describe("runOAuthConsent (init's browser flow)", () => {
-  /**
-   * A scripted OAuth server: register mints a client id; the token endpoint
-   * verifies code+PKCE-verifier presence and answers a full token pair. The
-   * TEST plays the browser via the injectable `openBrowser` hook — it parses
-   * the authorize URL and drives the CLI's localhost callback.
-   */
   async function consentServer(opts: { tokenOk?: boolean } = {}) {
     const seen: { register?: Record<string, unknown>; token?: URLSearchParams } = {};
     const srv = await mcpServer({
@@ -1038,7 +985,7 @@ describe("runOAuthConsent (init's browser flow)", () => {
           const redirect = new URL(u.searchParams.get("redirect_uri")!);
           redirect.searchParams.set("code", "auth-code-1");
           redirect.searchParams.set("state", u.searchParams.get("state")!);
-          void fetch(redirect); // the browser "approving" consent
+          void fetch(redirect);
         },
       });
       assert.equal(clientId, "client-1");
@@ -1156,8 +1103,6 @@ describe("oauthDiscovery", () => {
   });
 });
 
-// The two errors a cold start hits. Plan 75: both used to describe the problem
-// and point at an INTERACTIVE fix, which a headless agent cannot take.
 describe("createMcpClient — the cold-start errors name a non-interactive fix", () => {
   it("no host: throws the shared message, not a private copy of it", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "decanter-coldstart-"));
@@ -1185,8 +1130,6 @@ describe("createMcpClient — the cold-start errors name a non-interactive fix",
     }
   });
 
-  // Plan 92: the same empty dir, the same host — the mode is the only
-  // difference, and it turns a cold-start error into a working client.
   it("upstream mode: no credentials is the expected state, not a cold start", () => {
     const dir = mkdtempSync(path.join(os.tmpdir(), "decanter-coldstart-"));
     try {

@@ -1,14 +1,3 @@
-// Plan 7 — the engine backend for preflight's `--simulate` stage. Runs a
-// transformed simulation
-// workflow through a *real* n8n via route B (validated by the Plan 7 spike):
-// `n8n import:workflow` + `n8n execute --id --rawOutput` in a throwaway
-// container, no server and no credentials, output scraped from the result JSON.
-//
-// Backend: Docker (`n8nio/n8n:<version>`). The plan's eventual default is a
-// dependency-free `npx n8n@<ver>` backend; that needs its own validation
-// (heavy native install) and is a follow-up — the backend is pluggable, Docker
-// is what's proven. `--network none` adds an enforced outbound cutoff on top of
-// the structural guarantee (no I/O-capable node survives the transform).
 import { execFile as execFileCb } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -19,34 +8,25 @@ import type { RunItem } from "./simulate.mts";
 
 const execFile = promisify(execFileCb);
 
-/** n8n version the engine defaults to — the smoke-suite pin (Plan 7 version policy). */
-/* Keep in sync with test/smoke-n8n.mts IMAGE and .github/workflows/ci.yml smoke floor. */
 export const DEFAULT_N8N_VERSION = "2.30.7";
 
-/** Fixed workflow id the sim copy is imported under (throwaway DB, one workflow). */
 const SIM_WORKFLOW_ID = "decantersim0000";
 const EXEC_MARKER = "---DECANTER-EXEC---";
 
 export interface EngineOptions {
-  /** n8n version tag (e.g. "2.30.7"). */
   version: string;
-  /** Enforce Docker `--network none` — the opt-in hard-isolation mode. */
   networkNone?: boolean;
 }
 
 export interface EngineRun {
-  /** Per-node output items (first run, first output), keyed by node name. */
   runData: Map<string, RunItem[]>;
-  /** True when the engine reported the run as successful. */
   ok: boolean;
-  /** Engine error message when the run failed (else undefined). */
   error?: string;
 }
 
 const docker = (args: string[], opts: { timeoutMs?: number } = {}) =>
   execFile("docker", args, { encoding: "utf8", maxBuffer: 128 * 1024 * 1024, timeout: opts.timeoutMs ?? 120_000 });
 
-/** True when a Docker daemon is reachable — lets the simulate stage / `test:sim` skip cleanly. */
 export async function dockerAvailable(): Promise<boolean> {
   try {
     await docker(["version", "--format", "{{.Server.Version}}"], { timeoutMs: 10_000 });
@@ -56,9 +36,6 @@ export async function dockerAvailable(): Promise<boolean> {
   }
 }
 
-/** Isolation env for the engine container (Plan 7 task 4): telemetry/notifications/
- *  template fetches off, Code-node module allowlists emptied. Credentials never
- *  enter — `docker run` passes only these `-e` values, so host `N8N_*` stays out. */
 function isolationEnv(): string[] {
   return [
     "N8N_DIAGNOSTICS_ENABLED=false",
@@ -71,7 +48,6 @@ function isolationEnv(): string[] {
   ];
 }
 
-/** Normalize an n8n `runData` object (from CLI JSON or the API) into a per-node item map. */
 function runDataToMap(rd: Record<string, unknown>): Map<string, RunItem[]> {
   const map = new Map<string, RunItem[]>();
   for (const [node, runs] of Object.entries(rd)) {
@@ -81,7 +57,6 @@ function runDataToMap(rd: Record<string, unknown>): Map<string, RunItem[]> {
   return map;
 }
 
-/** Parse the `--rawOutput` result JSON that follows our marker, into a runData map. */
 function parseRunData(stdout: string): EngineRun {
   const after = stdout.includes(EXEC_MARKER) ? stdout.slice(stdout.indexOf(EXEC_MARKER) + EXEC_MARKER.length) : stdout;
   const start = after.indexOf("{");
@@ -100,12 +75,6 @@ function parseRunData(stdout: string): EngineRun {
   return { runData: runDataToMap(parsed.data?.resultData?.runData ?? {}), ok: error === undefined, error };
 }
 
-/**
- * Import the simulation workflow into a throwaway n8n and execute it, returning
- * per-node output. Throws only on infrastructure failure (no Docker, image
- * missing); a workflow that errors inside the engine comes back as `ok: false`
- * with the message — the caller decides what a failed run means.
- */
 export async function runEngine(workflow: Workflow, opts: EngineOptions, log: Log): Promise<EngineRun> {
   const image = `n8nio/n8n:${opts.version}`;
   const tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-sim-"));
@@ -126,7 +95,6 @@ export async function runEngine(workflow: Workflow, opts: EngineOptions, log: Lo
     return parseRunData(stdout + stderr);
   } catch (err) {
     const e = err as { stdout?: string; stderr?: string; message?: string };
-    // A non-zero exit with a result JSON still means "ran, workflow errored".
     if ((e.stdout ?? "").includes(EXEC_MARKER)) return parseRunData((e.stdout ?? "") + (e.stderr ?? ""));
     throw new Error(`engine run failed (${image}): ${(e.stderr || e.message || "").split("\n").slice(0, 3).join(" ").slice(0, 300)}`);
   } finally {
@@ -135,30 +103,16 @@ export async function runEngine(workflow: Workflow, opts: EngineOptions, log: Lo
   }
 }
 
-/** Stable name of the kept-alive viewer container (one at a time; replaced per run). */
 export const VIEWER_CONTAINER = "decanter-sim-viewer";
-/** Fixed local owner for the throwaway viewer — printed so you can log in to browse. */
 export const VIEWER_LOGIN = { email: "simulate@decanter.local", password: "Decanter-Sim-0000", firstName: "Decanter", lastName: "Simulate" };
 
 export interface Viewer {
-  /** URL of the saved execution in the (kept-alive) local n8n UI. */
   url: string;
-  /** Local login for the throwaway viewer instance (n8n requires auth). */
   login: { email: string; password: string };
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/**
- * Launch a *kept-alive* local n8n that has the simulation run saved and
- * browsable: import + `n8n execute` (persists the run) + `n8n start` (serves
- * it). Returns the execution's UI URL and a local login (n8n requires auth; we
- * seed a fixed throwaway owner). The container is left running (bound to
- * 127.0.0.1 only, throwaway data, no credentials) and replaced on the next
- * viewer run. The diff comes from the separate headless run, so nothing is read
- * back here. Incompatible with `--network none` (a published port needs a
- * network). Throwaway DB ⇒ the run is always execution id 1.
- */
 export async function startViewer(workflow: Workflow, opts: EngineOptions, log: Log): Promise<Viewer> {
   const image = `n8nio/n8n:${opts.version}`;
   // A *stable* file the long-lived viewer bind-mounts: `docker run -d` is
@@ -175,10 +129,6 @@ export async function startViewer(workflow: Workflow, opts: EngineOptions, log: 
   };
   writeFileSync(simFile, JSON.stringify(viewerWf));
   log.info(`engine: ${image} — starting a local viewer (kept alive so you can open the run)`);
-  // Minimal env: enough to save the run and serve it over http. The strict
-  // task-runner isolation (empty module allowlist, etc.) belongs to the headless
-  // dry run — the viewer's safety is structural (no credentials survive the
-  // transform), and it needs a network for the browser anyway.
   await docker([
     "run", "-d", "--name", VIEWER_CONTAINER, "-p", "127.0.0.1::5678",
     "-e", "N8N_SECURE_COOKIE=false", "-e", "N8N_DIAGNOSTICS_ENABLED=false", "-e", "N8N_PERSONALIZATION_ENABLED=false",

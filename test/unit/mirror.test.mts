@@ -1,7 +1,3 @@
-// Unit tests for the live-mirror orchestrator (lib/mirror.mts, Plan 51 Part A):
-// debounce coalescing, the per-workflow overlap guard, and the tracked / no-git
-// skip rails — all driven through injected seams (fake clock, stub refresh,
-// stub git probe) so no ports, real git, or MCP are needed.
 import assert from "node:assert/strict";
 import { execFile as execFileCb } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -16,7 +12,6 @@ const execFile = promisify(execFileCb);
 const TMP = mkdtempSync(path.join(os.tmpdir(), "decanter-mirror-"));
 after(() => rmSync(TMP, { recursive: true, force: true }));
 
-/** A pulled workflow folder under `root` so findWorkflowDir(root, id) resolves. */
 function pulledRoot(id: string): string {
   const root = mkdtempSync(path.join(TMP, "root-"));
   const dir = path.join(root, "wf");
@@ -25,7 +20,6 @@ function pulledRoot(id: string): string {
   return root;
 }
 
-/** A controllable clock: timers fire only when `fireAll()` is called. */
 function fakeClock() {
   let seq = 0;
   const timers = new Map<number, () => void>();
@@ -100,15 +94,15 @@ describe("createMirror", () => {
   });
 
   it("tracks via config.workflows AND via a locally-pulled folder", async () => {
-    const root = pulledRoot("dir-id"); // pulled folder, NOT in config.workflows
+    const root = pulledRoot("dir-id");
     const calls: string[] = [];
     const { clock } = fakeClock();
     const mirror = createMirror({
       mcp: {} as never, root, workflows: ["cfg-id"], commitOnPull: false, liveMirror: true,
       log: recordingLog().log, clock, refresh: async (id) => void calls.push(id), isGitRepo: async () => true,
     });
-    mirror.schedule("cfg-id"); // tracked by config
-    mirror.schedule("dir-id"); // tracked by local folder
+    mirror.schedule("cfg-id");
+    mirror.schedule("dir-id");
     await mirror.drain();
     assert.deepEqual(calls.sort(), ["cfg-id", "dir-id"]);
   });
@@ -130,13 +124,6 @@ describe("createMirror", () => {
     assert.equal(rec.warns.filter((w) => w.includes("no git")).length, 1, "warned once");
   });
 
-  // Plan 63 task 3. The `isGitRepo` rail above covers "no repo at all"; this is
-  // the other half — a repo whose COMMIT fails (unset identity, index.lock, a
-  // rejecting hook). `commitWorkflowDir` returns "failed" and never throws, and
-  // the result used to be awaited and discarded, so the documented "a dirty tree
-  // is safety-committed before the pull" rail degraded into an unrecoverable
-  // overwrite. Drives the REAL `defaultRefresh` (no `refresh` stub): if the skip
-  // regresses, `pullWorkflow` runs against `mcp: {}` and the test blows up.
   it("skips the refresh when the safety commit FAILS, not just when git is absent", async () => {
     const root = mkdtempSync(path.join(TMP, "root-"));
     const dir = path.join(root, "wf");
@@ -145,13 +132,11 @@ describe("createMirror", () => {
     await execFile("git", ["-C", root, "init", "-q"]);
     await execFile("git", ["-C", root, "config", "user.email", "t@example.com"]);
     await execFile("git", ["-C", root, "config", "user.name", "T"]);
-    // a pre-commit hook that always refuses — the deterministic stand-in for
-    // every real way a commit fails
     const hooks = path.join(root, "refusing-hooks");
     mkdirSync(hooks, { recursive: true });
     writeFileSync(path.join(hooks, "pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     await execFile("git", ["-C", root, "config", "core.hooksPath", hooks]);
-    writeFileSync(path.join(dir, "dirty.js"), "return [];\n"); // something to commit
+    writeFileSync(path.join(dir, "dirty.js"), "return [];\n");
 
     const { clock } = fakeClock();
     const rec = recordingLog();
@@ -191,13 +176,12 @@ describe("createMirror", () => {
     await flush();
     assert.equal(started.length, 1, "first refresh in flight");
 
-    // a burst arrives while the first pull is still running
     mirror.schedule("wf-a");
     fireAll();
     await flush();
     assert.equal(started.length, 1, "no second refresh started concurrently (queued)");
 
-    gates[0].resolve(); // first pull finishes → queued re-run fires
+    gates[0].resolve();
     await flush();
     assert.equal(started.length, 2, "the queued burst re-ran exactly once");
     gates[1].resolve();

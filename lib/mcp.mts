@@ -1,10 +1,3 @@
-// n8n MCP client (Plan 32): the sync backend for the workflow code path.
-// Speaks JSON-RPC over n8n's Streamable-HTTP MCP endpoint with a minimal
-// hand-rolled client — no SDK dependency. Auth is either a rotatable bearer
-// token (N8N_MCP_TOKEN) or OAuth (client id + refresh token minted by `init`,
-// stored in .decanter-auth.json) — or nobody's, when a proxy in front of n8n
-// attaches it (N8N_DECANTER_AUTH=upstream, Plan 92). All shapes verified
-// against n8n 2.30.7 (plans/OPEN-32 spike).
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { AUTH_MODE_ENV, HOST_UNSET } from "./config.mts";
@@ -16,36 +9,19 @@ export const MCP_PATH = "/mcp-server/http";
 export const AUTH_FILE = ".decanter-auth.json";
 export const PROTOCOL_VERSION = "2025-03-26";
 
-/**
- * n8n's own guidance for a workflow that hasn't been opted into MCP —
- * mirrored (not invented) so CLI hints match what the server says.
- */
 export const ENABLE_MCP_HINT = 'enable MCP access from the workflow card in the n8n workflows list (⋯ menu), or from the workflow settings, then retry';
 
-/**
- * The prerequisite chain for a REST verb (`executions`, `backup`) on a
- * workflow that isn't in the local mirror (Plan 89): pulling it is the fix,
- * and `pull` itself needs the workflow opted into MCP — a user who just built
- * something in the n8n UI hits that wall first, so the message names both
- * links, not just the first one. Reuses `ENABLE_MCP_HINT` verbatim rather than
- * retyping n8n's own wording. Not for `pull` itself: there, "no match" means
- * nothing on the instance matches (or the remote list failed), and telling
- * the user to pull is wrong advice.
- */
 export const NOT_PULLED_HINT = `pull it first, and \`pull\` needs the workflow opted into MCP: ${ENABLE_MCP_HINT}`;
 
-/** One workflow row from `search_workflows` (all workflows, opted-in or not). */
 export interface McpWorkflowSummary {
   id: string;
   name: string | null;
   active: boolean | null;
-  /** The per-workflow MCP opt-in gate: details/edit tools refuse without it. */
   availableInMCP: boolean;
   updatedAt?: string | null;
   [key: string]: unknown;
 }
 
-/** Summary returned by `update_workflow` (the tool never returns the workflow). */
 export interface McpUpdateSummary {
   workflowId: string;
   name: string;
@@ -55,18 +31,12 @@ export interface McpUpdateSummary {
   [key: string]: unknown;
 }
 
-/** One `update_workflow` operation (the subset the decanter issues). */
 export type McpOperation =
   | { type: "updateNodeParameters"; nodeName: string; parameters: Record<string, unknown> }
   | { type: "renameNode"; oldName: string; newName: string }
   | { type: "addNode"; node: { id?: string; name: string; type: string; typeVersion: number; position?: [number, number]; parameters?: Record<string, unknown> } }
   | { type: "setWorkflowMetadata"; name?: string; description?: string };
 
-/**
- * A tool call the server answered with `isError: true`. `text` is the server's
- * own message (n8n replies with plain prose or a small `{"error": …}` JSON) —
- * surfaced verbatim so its guidance reaches the user unfiltered.
- */
 export class McpToolError extends Error {
   constructor(tool: string, text: string) {
     super(`${tool}: ${text}`);
@@ -74,7 +44,6 @@ export class McpToolError extends Error {
   }
 }
 
-/** True when an error is the per-workflow "not available in MCP" refusal. */
 export function isUnavailableInMcp(err: unknown): boolean {
   return err instanceof Error && /not available in MCP/i.test(err.message);
 }
@@ -102,19 +71,8 @@ function isToolNotFound(err: unknown, name: string): boolean {
   return err instanceof Error && new RegExp(`\\bTool ${name} not found\\b`).test(err.message);
 }
 
-/** Per client, the name each renamed tool answered to — one probe per process, not per call. */
 const resolvedToolName = new WeakMap<McpClient, Map<string, string>>();
 
-/**
- * Call a renamed tool by whichever of its names this n8n knows. Probing beats
- * `tools/list` here: a server only ever lacks one of the names, and a probe
- * that misses costs exactly the one round-trip a listing would. A name is
- * remembered once the tool itself answered — a result, or its own `isError`
- * (`McpToolError`). A transport failure, a 429 that outlasted the backoff or
- * any other JSON-RPC error proves nothing about the name, so it is not
- * remembered: caching it would send every later call in a multi-ref run to a
- * name an older n8n does not have.
- */
 export async function callToolByAnyName<T = Record<string, unknown>>(mcp: McpClient, names: readonly [string, ...string[]], args: Record<string, unknown>): Promise<T> {
   const cache = resolvedToolName.get(mcp) ?? new Map<string, string>();
   resolvedToolName.set(mcp, cache);
@@ -137,44 +95,23 @@ export async function callToolByAnyName<T = Record<string, unknown>>(mcp: McpCli
   throw lastErr;
 }
 
-// ---------- auth ----------
-
-/** .decanter-auth.json — OAuth credentials minted by `init` (gitignored, 0600). */
 export interface McpAuthFile {
   host: string;
   clientId: string;
-  /** Single-use: every refresh rotates it; the file is rewritten on each rotation. */
   refreshToken: string;
   accessToken?: string;
-  /** ISO timestamp; the cached access token is reused until shortly before this. */
   accessTokenExpiresAt?: string;
 }
 
 export type McpAuth =
   | { kind: "bearer"; token: string }
   | { kind: "oauth"; file: string; data: McpAuthFile }
-  /**
-   * Decanter holds no credential and sends no `Authorization` header at all —
-   * a proxy in front of n8n attaches one (Plan 92). It is a MEMBER rather than
-   * a second nullable concept so that `resolveMcpAuth` returning `null` keeps
-   * meaning exactly "unusable, tell the user how to set up".
-   */
   | { kind: "upstream" };
 
-/**
- * Strictly local — the path `init` mints into and every rotation rewrites.
- * `readAuthFilePath` is the read-side counterpart, which may resolve elsewhere.
- */
 export function authFilePath(configDir: string): string {
   return path.join(configDir, AUTH_FILE);
 }
 
-/**
- * Where the auth file is READ from: this dir, or the main checkout's copy when
- * this is a linked worktree without one (`credentialFile`). Rotation persists
- * to whatever this returns, so the shared file keeps exactly one writer —
- * see `credentialFile` for why a copy would be actively wrong here.
- */
 export function readAuthFilePath(configDir: string): string {
   return credentialFile(configDir, AUTH_FILE);
 }
@@ -189,11 +126,6 @@ export function readAuthFile(configDir: string): McpAuthFile | null {
   }
 }
 
-/**
- * Atomic auth-file persist (`.tmp` + rename): a concurrent reader (watch vs.
- * a manual push) never sees a half-written file — with single-use refresh
- * tokens, a torn read would cost the whole session.
- */
 function persistAuthFile(file: string, data: McpAuthFile): void {
   const tmp = `${file}.tmp`;
   writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
@@ -204,18 +136,8 @@ export function writeAuthFile(configDir: string, data: McpAuthFile): void {
   persistAuthFile(authFilePath(configDir), data);
 }
 
-/**
- * Resolve MCP credentials: N8N_MCP_TOKEN (env / .env) wins, then the OAuth
- * auth file. An auth file minted for a different host is stale and ignored
- * (warned) — `init` against the new host refreshes it.
- */
 export function resolveMcpAuth(configDir: string, host: string, log?: Log, authMode: AuthMode = "credentials"): McpAuth | null {
-  // FIRST, ahead of the token and the auth file: in upstream mode a credential
-  // sitting in the environment is not a fallback, it is a header decanter must
-  // not send. Warn rather than obey, so an ignored secret reads as ignored.
   if (authMode === "upstream") {
-    // `existsSync`, not `readAuthFile`: a corrupt auth file is irrelevant here
-    // and must not throw on the one path that never reads it.
     const stale = [process.env.N8N_MCP_TOKEN ? "N8N_MCP_TOKEN" : "", existsSync(readAuthFilePath(configDir)) ? AUTH_FILE : ""].filter((s) => s !== "");
     if (stale.length > 0) log?.warn(`${AUTH_MODE_ENV}=upstream — ignoring ${stale.join(" and ")}; decanter sends no MCP credential and the upstream auth proxy attaches one`);
     return { kind: "upstream" };
@@ -229,15 +151,10 @@ export function resolveMcpAuth(configDir: string, host: string, log?: Log, authM
     log?.warn(`${AUTH_FILE} was minted for ${data.host}, not ${host} — ignoring it; re-run: n8n-decanter init`);
     return null;
   }
-  // Worth one line: the rotating token now has a writer outside this worktree,
-  // so a reader wondering why credentials work here can see where they came from.
   if (file !== authFilePath(configDir)) log?.info(`${AUTH_FILE}: using the main checkout's copy — ${file}`);
   return { kind: "oauth", file, data };
 }
 
-// ---------- 429 backoff, shared by every n8n endpoint we call ----------
-
-/** How many times a 429 is retried before the status reaches the caller. */
 const RATE_LIMIT_RETRIES = 5;
 
 /**
@@ -256,7 +173,6 @@ function rateLimitDelayMs(res: Response, retryCount: number): number {
   return Math.min(1000 * 2 ** (retryCount - 1), 8000);
 }
 
-/** Injectable for tests only — the backoff would otherwise take real seconds. */
 export interface RetryOpts {
   sleep?: (ms: number) => Promise<void>;
   log?: Log;
@@ -278,12 +194,10 @@ async function fetchRateLimited(url: string, init: RequestInit, timeoutMs: numbe
     retries++;
     const delayMs = rateLimitDelayMs(res, retries);
     if (delayMs > 5000) opts?.log?.warn(`n8n rate-limited ${what} (429) — waiting ${Math.round(delayMs / 1000)}s before retrying`);
-    await res.text().catch(() => {}); // drain before the retry
+    await res.text().catch(() => {});
     await sleep(delayMs);
   }
 }
-
-// ---------- OAuth plumbing (shared by init's consent flow and token refresh) ----------
 
 interface OAuthDiscovery {
   authorization_endpoint: string;
@@ -321,35 +235,19 @@ export async function oauthDiscovery(host: string, timeoutMs: number, opts?: Ret
 export interface OAuthTokens {
   accessToken: string;
   refreshToken: string;
-  /** ISO timestamp derived from `expires_in` (n8n: 3600s), minus a safety margin. */
   accessTokenExpiresAt: string;
 }
 
-/**
- * One failure, three diagnoses (Plan 87). The old text called EVERY non-ok
- * refresh an expiry and sent the user to a bare `init` — which reuses the same
- * auth file and never re-mints, so the advice looped back to the start and the
- * only way out looked like deleting credentials that were often fine.
- *
- * The safe side here is unambiguous: **never advise discarding a credential
- * unless we know it is spent**, and only `invalid_grant` knows that.
- */
 function refreshErrorMessage(reason: string): string {
   if (reason === "invalid_grant") {
     return `MCP session expired (invalid_grant — the stored refresh token is spent or was revoked) — re-run: n8n-decanter init --reauth`;
   }
   if (reason === "HTTP 429") {
-    // Only reachable after fetchRateLimited has spent its retries.
     return `n8n is rate-limiting the OAuth token endpoint (429) — your credentials are fine; wait for the limit to reset (n8n's window is 5 minutes) and run the command again`;
   }
   return `MCP token refresh failed (${reason}) — this does not mean your credentials are spent; retry, and check that n8n is reachable and MCP access is still enabled`;
 }
 
-/**
- * A failed token-grant call, carrying the server's OAuth error code so the
- * client can tell a lost refresh race (`invalid_grant` — recoverable by
- * re-reading the rotated auth file) from a genuinely dead session.
- */
 export class TokenRefreshError extends Error {
   reason: string;
   constructor(reason: string) {
@@ -373,7 +271,6 @@ function tokensFromResponse(body: Record<string, unknown>, fallbackRefreshToken?
   return {
     accessToken: body.access_token,
     refreshToken,
-    // 60s safety margin so a token never expires mid-request
     accessTokenExpiresAt: new Date(Date.now() + (expiresIn - 60) * 1000).toISOString(),
   };
 }
@@ -406,7 +303,6 @@ export async function refreshAccessToken(host: string, clientId: string, refresh
   return tokensFromResponse(body, refreshToken);
 }
 
-/** Exchange an authorization code (init's consent flow) for the first token pair. */
 export async function exchangeAuthorizationCode(
   host: string,
   { clientId, code, redirectUri, codeVerifier }: { clientId: string; code: string; redirectUri: string; codeVerifier: string },
@@ -453,13 +349,6 @@ export async function registerOAuthClient(host: string, redirectUri: string, tim
   return body.client_id;
 }
 
-/**
- * Interactive OAuth consent (init's flow): register a client, open the n8n
- * consent page in the browser, catch the authorization code on a localhost
- * callback, exchange it for tokens. `openBrowser` is injectable for tests;
- * the authorize URL is always printed too (headless/SSH users open it by
- * hand — DECANTER_NO_BROWSER=1 skips the auto-open entirely).
- */
 export async function runOAuthConsent(
   host: string,
   { log, openBrowser, timeoutMs = 30_000, consentTimeoutMs = 300_000 }: { log: Log; openBrowser?: (url: string) => void; timeoutMs?: number; consentTimeoutMs?: number },
@@ -515,7 +404,6 @@ export async function runOAuthConsent(
   }
 }
 
-/** Best-effort platform browser opener; failures fall back to the printed URL. */
 export function openBrowserCommand(url: string): void {
   import("node:child_process").then(({ spawn }) => {
     const [cmd, args] = process.platform === "darwin"
@@ -526,8 +414,6 @@ export function openBrowserCommand(url: string): void {
     spawn(cmd, [...args], { stdio: "ignore", detached: true }).on("error", () => {}).unref();
   });
 }
-
-// ---------- the client ----------
 
 export class McpClient {
   #host: string;
@@ -545,15 +431,9 @@ export class McpClient {
     this.#auth = auth;
     this.#timeoutMs = requestTimeoutMs;
     this.#log = log;
-    // injectable for tests only — the 429 backoff would otherwise take real seconds
     this.#sleep = sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   }
 
-  /**
-   * Call one MCP tool and return its parsed payload (`structuredContent`,
-   * falling back to the JSON in the text content). `isError` results throw
-   * `McpToolError` carrying the server's message verbatim.
-   */
   async callTool<T = Record<string, unknown>>(name: string, args: Record<string, unknown>): Promise<T> {
     await this.#ensureInitialized();
     const result = (await this.#rpc("tools/call", { name, arguments: args })) as {
@@ -568,7 +448,6 @@ export class McpClient {
         const parsed = JSON.parse(text) as { error?: string };
         if (typeof parsed.error === "string") message = parsed.error;
       } catch {
-        // plain-prose error text — keep as is
       }
       throw new McpToolError(name, message);
     }
@@ -589,24 +468,14 @@ export class McpClient {
       });
       await this.#rpc("notifications/initialized");
     })().catch((err) => {
-      // a transient handshake failure must not poison every later call
-      // (multi-ref runs, long-lived watch) — let the next caller retry
       this.#initialized = undefined;
       throw err;
     });
     return this.#initialized;
   }
 
-  /**
-   * Current bearer: the static token, or a cached/refreshed OAuth access token.
-   * There is no upstream answer — that mode has no token to return, which is
-   * why `authHeaders` checks for it ABOVE this method rather than here.
-   */
   async #accessToken(forceRefresh = false): Promise<string> {
     if (this.#auth.kind === "bearer") return this.#auth.token;
-    // Unreachable via `authHeaders`; a guard, not a code path, so a future
-    // caller that skips it fails with a sentence instead of a TypeError on
-    // `data` deep inside the refresh machinery.
     if (this.#auth.kind === "upstream") throw new Error("internal: no MCP access token exists in upstream auth mode — use authHeaders()");
     const { data } = this.#auth;
     if (!forceRefresh && this.#cacheValid(data)) return data.accessToken!;
@@ -618,21 +487,6 @@ export class McpClient {
     return this.#refreshInFlight;
   }
 
-  /**
-   * The auth headers for one n8n request — for `#rpc` and for both guard
-   * proxies (Plan 33). The static token, or a cached/refreshed OAuth access
-   * token (same path `callTool` uses, so the proxies inherit the refresh-race
-   * coordination), or **nothing at all** in upstream mode. `forceRefresh`
-   * after a 401.
-   *
-   * Returns headers rather than a token so "send no credential" lives in ONE
-   * place. With a nullable token each of the three call sites would spell out
-   * its own conditional spread, and a `...(token && {…})` that silently drops
-   * on `""` is not a mistake the compiler catches. It also keeps the upstream
-   * check ABOVE `#accessToken`, whose OAuth machinery (`#refresh`,
-   * `#redeemAndPersist`, `#refreshInFlight`) would otherwise need widening for
-   * a case that can never reach it — and would TypeError if one did.
-   */
   async authHeaders(forceRefresh = false): Promise<Record<string, string>> {
     if (this.#auth.kind === "upstream") return {};
     return { authorization: `Bearer ${await this.#accessToken(forceRefresh)}` };
@@ -648,7 +502,6 @@ export class McpClient {
     return this.authKind === "oauth";
   }
 
-  /** Which credential shape this client uses — for wording a 401 (Plan 92). */
   get authKind(): McpAuth["kind"] {
     return this.#auth.kind;
   }
@@ -657,7 +510,6 @@ export class McpClient {
     return data.accessToken !== undefined && data.accessTokenExpiresAt !== undefined && new Date(data.accessTokenExpiresAt).getTime() > Date.now();
   }
 
-  /** Best-effort re-read of the auth file — another process may have rotated it. */
   #reReadAuth(file: string): McpAuthFile | null {
     try {
       return JSON.parse(readFileSync(file, "utf8")) as McpAuthFile;
@@ -686,16 +538,15 @@ export class McpClient {
     const { data, file } = this.#auth as Extract<McpAuth, { kind: "oauth" }>;
     const onDisk = this.#reReadAuth(file);
     if (onDisk !== null && this.#cacheValid(onDisk) && onDisk.accessToken !== data.accessToken) {
-      Object.assign(data, onDisk); // another process already refreshed — reuse its token
+      Object.assign(data, onDisk);
       return onDisk.accessToken!;
     }
     try {
       return await this.#redeemAndPersist(data, file);
     } catch (err) {
       if (!(err instanceof TokenRefreshError) || err.reason !== "invalid_grant") throw err;
-      // our token was spent: a lost race means the winner rotated + persisted
       const latest = this.#reReadAuth(file);
-      if (latest === null || latest.refreshToken === data.refreshToken) throw err; // no newer state — genuinely dead
+      if (latest === null || latest.refreshToken === data.refreshToken) throw err;
       Object.assign(data, latest);
       if (this.#cacheValid(data)) return data.accessToken!;
       return this.#redeemAndPersist(data, file);
@@ -704,7 +555,6 @@ export class McpClient {
 
   async #redeemAndPersist(data: McpAuthFile, file: string): Promise<string> {
     const tokens = await refreshAccessToken(this.#host, data.clientId, data.refreshToken, this.#timeoutMs, { sleep: this.#sleep, log: this.#log });
-    // the refresh token ROTATED — persist before anything can interrupt us
     data.refreshToken = tokens.refreshToken;
     data.accessToken = tokens.accessToken;
     data.accessTokenExpiresAt = tokens.accessTokenExpiresAt;
@@ -748,7 +598,7 @@ export class McpClient {
         throw err;
       }
       if (res.status === 401 && this.canRefresh && !refreshed) {
-        refreshed = true; // access token may have just expired — refresh once
+        refreshed = true;
         continue;
       }
       // n8n rate-limits the MCP endpoint (verified: 100 requests per IP per
@@ -761,7 +611,7 @@ export class McpClient {
         rateRetries++;
         const delayMs = rateLimitDelayMs(res, rateRetries);
         if (delayMs > 5000) this.#log?.warn(`n8n rate-limited the MCP endpoint (429) — waiting ${Math.round(delayMs / 1000)}s before retrying (n8n allows 100 requests / 5 min by default)`);
-        await res.text().catch(() => {}); // drain before the retry
+        await res.text().catch(() => {});
         await this.#sleep(delayMs);
         continue;
       }
@@ -828,15 +678,12 @@ export class McpClient {
           const parsed = JSON.parse(line.slice(5).trim()) as typeof message;
           if (parsed?.id === body.id) message = parsed;
         } catch {
-          // non-JSON SSE line (comment/heartbeat) — skip
         }
       }
     } else if (text !== "") {
       try {
         message = JSON.parse(text) as typeof message;
       } catch {
-        // a captive portal / reverse proxy answering 200 with HTML — name the
-        // problem instead of leaking a raw SyntaxError
         throw new Error(`MCP ${method}: the server answered 200 with non-JSON content (${JSON.stringify(text.slice(0, 120))}) — is ${this.#host} really your n8n instance (captive portal, proxy)?`);
       }
     }
@@ -846,11 +693,6 @@ export class McpClient {
   }
 }
 
-/**
- * Build the MCP client for a loaded config, or fail with setup guidance.
- * MCP is the sync backend for the workflow code path (Plan 32) — every
- * pull/push/status/watch/lifecycle verb goes through here.
- */
 export function createMcpClient(config: { host: string; configDir: string; requestTimeoutMs: number; authMode?: AuthMode }, log?: Log): McpClient {
   if (config.host === "") {
     throw new Error(HOST_UNSET);
@@ -865,12 +707,8 @@ export function createMcpClient(config: { host: string; configDir: string; reque
   return new McpClient({ host: config.host, auth, requestTimeoutMs: config.requestTimeoutMs, log });
 }
 
-// ---------- typed tool wrappers ----------
-
-/** The page size `searchWorkflows` requests — a full page means "probably truncated". */
 const SEARCH_LIMIT = 200;
 
-/** All workflows on the instance (opted-in or not); `availableInMCP` gates detail/edit. */
 export async function searchWorkflows(mcp: McpClient, log?: Log): Promise<McpWorkflowSummary[]> {
   const res = await mcp.callTool<{ data: McpWorkflowSummary[] }>("search_workflows", { limit: SEARCH_LIMIT });
   const rows = res.data ?? [];
@@ -880,18 +718,8 @@ export async function searchWorkflows(mcp: McpClient, log?: Log): Promise<McpWor
   return rows;
 }
 
-/**
- * The workflow tip — what the n8n editor shows: the unpublished draft when one
- * exists, else the published content. Node `jsCode` is byte-exact. Refuses
- * workflows not opted into MCP (`isUnavailableInMcp`).
- */
 export async function getWorkflowDetails(mcp: McpClient, id: string): Promise<Workflow> {
   const res = await mcp.callTool<{ workflow: Workflow }>("get_workflow_details", { workflowId: id });
-  // Normalize the guarded-authoring shape at the single read choke point: a
-  // JS Code node born over MCP `addNode` carries NO jsCode param (the guard
-  // blocks code in addNode; n8n stores the params as sent). Treat it as
-  // empty source so pull lands it as a file and push can seed it — instead
-  // of every verb ignoring it as "not a JS Code node".
   for (const node of res.workflow.nodes ?? []) {
     if (node.type === CODE_NODE_TYPE && node.parameters && node.parameters.jsCode === undefined
         && (node.parameters.language === undefined || node.parameters.language === "javaScript")) {
@@ -901,19 +729,10 @@ export async function getWorkflowDetails(mcp: McpClient, id: string): Promise<Wo
   return res.workflow;
 }
 
-/** Atomic op batch; addresses nodes by NAME. Returns a summary, never the workflow. */
 export async function updateWorkflow(mcp: McpClient, id: string, operations: McpOperation[]): Promise<McpUpdateSummary> {
   return mcp.callTool<McpUpdateSummary>("update_workflow", { workflowId: id, operations });
 }
 
-/**
- * `prepare_workflow_pin_data` (`prepare_test_pin_data` before n8n 2.34) result — a **schema oracle** for scenario scaffolding
- * (Plan 37). Read-only/idempotent; the server returns **JSON Schemas, never
- * data** (the caller authors realistic values). `nodeSchemasToGenerate` is keyed
- * by node name; `nodesWithoutSchema` need pins but have no schema (empty
- * defaults); `nodesSkipped` execute normally (no pin needed). Shape source-
- * verified against n8n's prepare-workflow-pin-data.tool.ts (2026-07-22).
- */
 export interface PinDataScaffold {
   nodeSchemasToGenerate: Record<string, unknown>;
   nodesWithoutSchema: string[];
@@ -927,32 +746,19 @@ export interface PinDataScaffold {
   };
 }
 
-/** Ask n8n for the per-node output schemas of the nodes a test run must pin (read-only). */
 export async function prepareTestPinData(mcp: McpClient, id: string): Promise<PinDataScaffold> {
   return callToolByAnyName<PinDataScaffold>(mcp, MCP_TOOL.preparePinData, { workflowId: id });
 }
 
-/** One execution row from `search_workflow_executions` — metadata only, never run data. */
 export interface McpExecutionSummary {
   id: string;
   workflowId?: string;
-  /** n8n execution status: `success` | `error` | `running` | `waiting` | … */
   status?: string;
   mode?: string;
   startedAt?: string | null;
   stoppedAt?: string | null;
 }
 
-/**
- * Recent executions of a workflow — **metadata only** (status/timing, no run
- * data; `readOnlyHint`/`idempotentHint`), over MCP `search_workflow_executions`
- * (`search_executions` on n8n ~2.30–2.33; shape source-verified 2026-07-22,
- * unchanged through 2.44.5 bar an added `nextCursor`). The health signal behind
- * `preflight`'s `history` check. The tool doesn't guarantee an order — the
- * caller sorts/interprets. Throws (in-band `error` or an MCP `isError`) when the
- * server lacks the tool or refuses access, so the caller can fall back to the
- * REST executions API.
- */
 export async function searchExecutions(mcp: McpClient, { workflowId, status, limit }: { workflowId?: string; status?: string[]; limit?: number }): Promise<McpExecutionSummary[]> {
   const res = await callToolByAnyName<{ data?: McpExecutionSummary[]; error?: string }>(mcp, MCP_TOOL.searchExecutions, {
     ...(workflowId !== undefined && { workflowId }),
@@ -973,7 +779,6 @@ export async function publishWorkflowMcp(mcp: McpClient, id: string): Promise<{ 
   return res;
 }
 
-/** Return a published workflow to draft-only (same in-band error contract). */
 export async function unpublishWorkflowMcp(mcp: McpClient, id: string): Promise<void> {
   const res = await mcp.callTool<{ success: boolean; error?: string }>("unpublish_workflow", { workflowId: id });
   if (res.success !== true) throw new McpToolError("unpublish_workflow", res.error ?? "unpublish failed");

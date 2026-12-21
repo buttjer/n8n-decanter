@@ -1,10 +1,3 @@
-// Plan 64 task 3d: the CLI's scan and the scaffolded rename hook must recognise
-// the SAME set of node-reference forms.
-//
-// They cannot share code — the hook is a standalone `.mjs` that `init` copies
-// into a user's project and that has no access to `lib/`. So the contract is
-// pinned mechanically instead: one corpus, both implementations, same verdict.
-//
 // The forms are n8n's, not ours: `applyAccessPatterns` rewrites exactly these
 // four on a rename. Anything n8n treats as a reference must be visible to the
 // guard, or a rename strands a call site nothing reports.
@@ -21,14 +14,9 @@ const PROJECT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../.
 const TMP = mkdtempSync(path.join(os.tmpdir(), "decanter-refforms-"));
 after(() => rmSync(TMP, { recursive: true, force: true }));
 
-// The hook locates the sync dir from its OWN path (`import.meta.dirname`, two
-// levels up) rather than from cwd, so each fixture has to materialize it where
-// `init` does — `<syncdir>/.claude/hooks/` — not at a shared temp root. Copied
-// from `.mjs.example`, which is inert in this repo on purpose.
 const TEMPLATE_HOOK = path.join(PROJECT, "template/.claude/hooks/rename-refs.mjs.example");
 const hookIn = (dir: string) => path.join(dir, ".claude", "hooks", "rename-refs.mjs");
 
-/** Every snippet here references a node named exactly `Fetch`. */
 const REFERENCES = [
   "$('Fetch')",
   '$("Fetch")',
@@ -42,7 +30,6 @@ const REFERENCES = [
   '$items("Fetch", 0)',
 ];
 
-/** None of these reference a node named `Fetch` — a regex must not claim they do. */
 const NON_REFERENCES = [
   "$('Fetched')",
   "$('Other')",
@@ -54,7 +41,6 @@ const NON_REFERENCES = [
 ];
 
 let seq = 0;
-/** Drive the hook the way the harness does: a rename payload on stdin. */
 function hookSees(snippet: string): boolean {
   const dir = path.join(TMP, `p-${seq++}`);
   const wf = path.join(dir, "workflows", "w");
@@ -68,13 +54,12 @@ function hookSees(snippet: string): boolean {
   const payload = JSON.stringify({ tool_input: { workflowId: "wf1", operations: [{ type: "renameNode", oldName: "Fetch", newName: "Fetched" }] } });
   try {
     execFileSync(process.execPath, [hookIn(dir)], { cwd: dir, input: payload, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"] });
-    return false; // exit 0 = found nothing
+    return false;
   } catch (err) {
     return (err as { status?: number }).status === 2;
   }
 }
 
-/** The CLI's view: does the scan attribute this snippet to the node `Fetch`? */
 const cliSees = (snippet: string): boolean => findNodeRefs(snippet).some((r) => r.name === "Fetch");
 
 describe("reference forms — CLI scan and scaffolded hook agree", () => {

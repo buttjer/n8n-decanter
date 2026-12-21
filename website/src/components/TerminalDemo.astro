@@ -1,7 +1,4 @@
 ---
-// Looping, scripted simulation of the interactive picker — types the bare
-// command, filters the list, picks a verb, streams push output, repeats.
-// Pure client-side DOM swapping (no framework); honors prefers-reduced-motion.
 ---
 
 <div class="mx-auto w-full max-w-3xl overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950 shadow-lg">
@@ -26,7 +23,6 @@
   #term-demo-body :global(.ok) { color: #34d399; }
   #term-demo-body :global(.warn) { color: #fbbf24; }
   #term-demo-body :global(.dim) { color: #71717a; }
-  /* Selected row is marked by the ❯ pointer alone — no highlight background. */
   #term-demo-body :global(.sel) { color: #fafafa; }
   #term-demo-body :global(.cur) { animation: term-blink 1s steps(1) infinite; }
   @keyframes term-blink { 50% { opacity: 0; } }
@@ -87,13 +83,11 @@
       '<div class="dim">  code/parse-invoice.js · code/format.ts</div>';
 
     const typed = "n8n-decanter";
-    // Type the command out one character at a time, slowly.
     const typing: [string, number][] = [...typed].map((_, n) => [
       prompt(`<span class="cmd">${typed.slice(0, n + 1)}</span>`, true),
       130,
     ]);
 
-    // [html, ms] frames; the loop cycles through them forever.
     const frames: [string, number][] = [
       [prompt("", true), 700],
       ...typing,

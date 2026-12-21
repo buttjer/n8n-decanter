@@ -1,5 +1,3 @@
-// Unit tests for the modification-aware template refresh core (lib/template.mts):
-// the classification table (the heart of the feature) and manifest I/O.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -10,14 +8,13 @@ import { classifyTemplateFile, MANIFEST_FILE, readManifest, writeManifest } from
 const TMP = mkdtempSync(path.join(os.tmpdir(), "decanter-template-"));
 after(() => rmSync(TMP, { recursive: true, force: true }));
 
-const A = "sha256:aaa"; // baseline / template-at-copy-time
-const B = "sha256:bbb"; // a different content
-const C = "sha256:ccc"; // a third, distinct content
+const A = "sha256:aaa";
+const B = "sha256:bbb";
+const C = "sha256:ccc";
 
 describe("classifyTemplateFile", () => {
   it("added — target does not exist", () => {
     assert.equal(classifyTemplateFile({ exists: false, templateHash: A }), "added");
-    // absent target wins even if a stale manifest entry lingers
     assert.equal(classifyTemplateFile({ exists: false, templateHash: A, manifestHash: A }), "added");
   });
 

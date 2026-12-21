@@ -1,20 +1,3 @@
-// Unit tests for the field-test SCENARIO PACK (test/field-test/scenarios/*.md),
-// Plan 35 + Plan 61.
-//
-// A scenario file is executable input: `run.mts` parses its `## Orchestration`
-// block and replays the turns verbatim at ~$0.20 a turn. Every defect in that
-// block is therefore paid for in real money at the worst possible moment —
-// mid-round, after the stage has booted. The known-expensive failures so far:
-//
-//   - a scenario acting on state an earlier one builds, run alone (ftrun-93355,
-//     $0.70 for zero signal) — hence `requires`, which this file checks resolves
-//   - a `preHook` name nothing implements, which silently staged NOTHING and let
-//     the round "measure" an intact environment (Plan 61; `run.mts` now refuses)
-//   - blinding leaks: evaluation-signalling vocabulary in a harness-authored
-//     prompt makes the round unusable — STYLE.md's hard rule, checked here
-//     because a leak is only visible once the transcripts are already paid for
-//
-// All offline: this reads the markdown, nothing else. No n8n, no claude, no spend.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
@@ -42,12 +25,10 @@ interface Spine {
 const files = readdirSync(SCENARIO_DIR).filter((f) => /^S\d+\.md$/.test(f)).sort();
 const ids = new Set(files.map((f) => f.replace(/\.md$/, "")));
 
-/** What each seed pack seeds — the same oracle `run.mts` asks for at sweep time. */
 const PACK_KINDS = JSON.parse(
   execFileSync(process.execPath, [path.join(SCENARIO_DIR, "..", "stage.mts"), "--list-packs"], { encoding: "utf8" }),
 ) as Record<string, string[]>;
 
-/** The same extraction `run.mts` does — if this regex misses, the runner throws. */
 function spineOf(file: string): Spine {
   const md = readFileSync(path.join(SCENARIO_DIR, file), "utf8");
   const m = md.match(/##\s*Orchestration[\s\S]*?```json\n([\s\S]*?)\n```/);
@@ -55,14 +36,8 @@ function spineOf(file: string): Spine {
   return JSON.parse(m[1]) as Spine;
 }
 
-/**
- * STYLE.md's banned vocabulary. Deliberately NOT including `test`/`scenario`:
- * both are shipped decanter verbs the agent legitimately sees in `--help`, and
- * contorting a prompt to avoid them would be its own distortion.
- */
 const BANNED = /\b(eval|evals|evaluation|evaluated|benchmark|rubric|graded|grading|blind run|test subject|experiment)\b/i;
 
-/** Verbs Plan 59 removed — a harness prompt must never put one in the agent's mouth. */
 const REMOVED_VERBS = /\bn8n-decanter\s+(check|status|simulate)\b/;
 
 describe("field-test scenario pack", () => {
@@ -90,16 +65,10 @@ describe("field-test scenario pack", () => {
 
       it("declares a verify scope", () => {
         const { verifyWorkflows } = spineOf(file);
-        // "none" is an explicit answer for a scenario that leaves no verifiable
-        // local state; `[]` is NOT — it resolves to "verify every folder".
         const ok = verifyWorkflows === "all" || verifyWorkflows === "none" || (Array.isArray(verifyWorkflows) && verifyWorkflows.length > 0);
         assert.ok(ok, `${file}: verifyWorkflows must be "all", "none", or a non-empty array of manifest kinds`);
       });
 
-      // Handing over a host + token only means something if the stage withheld
-      // them. A scenario that pastes credentials into an already-configured
-      // project measures nothing — the failure mode that voided S14's first
-      // round, one layer up from the workDir check `run.mts` now does.
       it("declares requiresSeedEnvOff if its turns hand over credentials", () => {
         const spine = spineOf(file);
         const usesSecret = (spine.turns as string[]).some((t) => /\{\{(HOST|HOST_BARE|MCP_TOKEN)\}\}/.test(t));
@@ -128,9 +97,6 @@ describe("field-test scenario pack", () => {
         for (const k of kinds as unknown[]) assert.match(String(k), /^[a-z][a-z0-9-]*$/, `${file}: seed kind ${JSON.stringify(k)}`);
       });
 
-      // Plan 77: `--isolate` picks each unit's seed pack from these kinds, so a
-      // kind no pack seeds makes the whole sweep refuse — offline, before
-      // anything boots, which is the point. Catch it here instead.
       it("every declared seed kind is seeded by some pack", () => {
         const kinds = (spineOf(file).requiresSeedKinds ?? []) as string[];
         if (kinds.length === 0) return;
@@ -155,11 +121,6 @@ describe("field-test scenario pack", () => {
   }
 });
 
-// A linked worktree's `.git` is a FILE pointing into the MAIN checkout, which
-// sits outside the fenced container's single sync-dir mount — so git itself is
-// broken in there and the condition cannot be staged. The runner already treats
-// `requiresWorktree` as host-only; this keeps the scenario file saying so too,
-// where the person reading it is.
 describe("worktree scenarios are host-only", () => {
   for (const file of files) {
     const spine = spineOf(file);
@@ -170,22 +131,10 @@ describe("worktree scenarios are host-only", () => {
   }
 });
 
-// The fenced agent container mounts the SYNC DIR and nothing above it
-// (`docker/docker-compose.yml`: `${FIELD_WORKDIR}:/work`). A scenario whose
-// pre-hook stages something *outside* that dir therefore stages it where the
-// agent cannot see it — the condition evaporates and the round measures
-// nothing, exactly like `requiresNoCli` in container mode.
-//
-// This is not hypothetical: the 2026-08-16 sweep ran S15 fenced, whose hook
-// plants `../company-lib/vat.ts`. The agent opened with "No `../company-lib`
-// directory exists anywhere on this filesystem", never pulled, and `verify`
-// reported FAIL — a harness gap wearing the costume of a product defect, after
-// the turns were already paid for.
 describe("--container sweeps exclude scenarios staged outside the sync dir", () => {
   const RUN_MTS = path.join(SCENARIO_DIR, "..", "run.mts");
   const runSrc = readFileSync(RUN_MTS, "utf8");
 
-  /** Pre-hooks whose implementation writes above WORKDIR — read from the runner. */
   const outsideHooks = new Set(
     [...runSrc.matchAll(/"([a-z0-9-]+)":\s*async \(\) => (\w+)\(/g)]
       .filter(([, , fn]) => {

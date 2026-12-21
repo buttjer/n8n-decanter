@@ -5,18 +5,6 @@ import { CODE_DIR, isJsCodeNode, placeholderFile, sha256 } from "./util.mts";
 
 export const STATE_FILE = ".decanter.json";
 
-/**
- * Adopt the `//@file:` placeholders in the read-only `workflow.json` snapshot as
- * the id-keyed node→file map. Re-pointing a placeholder is the sanctioned way to
- * remap a node's source file (notably a `.js`→`.ts` conversion — see PLAN.md),
- * so BOTH push and pull run this before doing anything else: push so the write
- * reads the new file, pull so the background live-mirror refresh can't revert a
- * conversion the agent just made (Plan 35 field-test finding — a pull firing
- * between the re-point and the first TS push left `.decanter.json` pointing at
- * the deleted `.js` and rewrote the placeholder back to `.js`). Missing or
- * unreadable snapshot is a no-op (the compliance guard reports it elsewhere);
- * only already-tracked nodes are touched.
- */
 export function reconcileFileMapFromSnapshot(dir: string, state: DecanterState): void {
   let snapshot: Workflow;
   try {
@@ -31,12 +19,6 @@ export function reconcileFileMapFromSnapshot(dir: string, state: DecanterState):
   }
 }
 
-/**
- * Locate the workflow folder a node file belongs to: the file's own
- * directory, or its parent when the file sits in `code/`. `marker` is the
- * file that proves a workflow folder — `.decanter.json` for sync state,
- * `workflow.json` for structure. Null when neither location qualifies.
- */
 export function nodeFileContextDir(filePath: string, marker: string = STATE_FILE): string | null {
   let dir = path.dirname(filePath);
   if (!existsSync(path.join(dir, marker)) && path.basename(dir) === CODE_DIR) {
@@ -45,15 +27,6 @@ export function nodeFileContextDir(filePath: string, marker: string = STATE_FILE
   return existsSync(path.join(dir, marker)) ? dir : null;
 }
 
-/**
- * Rename a node's source file *and* its `.remote.js` sibling to a new kebab
- * base. Never renames across extensions (an `ext` differing from the current
- * file's leaves the source in place — compiled JS must not silently become
- * "TS source"), and never clobbers an existing target: skipped renames are
- * silent because both callers handle them (pull rewrites content afterwards,
- * remote being authoritative; rename pre-checks collisions and throws).
- * Returns the wanted relative path (`code/<base><ext>`).
- */
 export function renameNodeFilePair(dir: string, current: string, base: string, ext: string, log: Log): string {
   const wanted = `${CODE_DIR}/${base}${ext}`;
   const renames: Array<[string, string]> = [[current.replace(/\.(ts|js)$/, ".remote.js"), `${CODE_DIR}/${base}.remote.js`]];
@@ -68,7 +41,6 @@ export function renameNodeFilePair(dir: string, current: string, base: string, e
   return wanted;
 }
 
-/** Missing state is null; corrupt state throws a clear, file-naming error. */
 export function readState(dir: string): DecanterState | null {
   const file = path.join(dir, STATE_FILE);
   if (!existsSync(file)) return null;
@@ -83,12 +55,6 @@ export function writeState(dir: string, state: DecanterState): void {
   writeFileSync(path.join(dir, STATE_FILE), JSON.stringify(state, null, 2) + "\n");
 }
 
-/**
- * Tracked `.js` node files with unpushed local edits (hash ≠ last-sync
- * hash) — exactly the files an embedded pull would overwrite with the
- * remote body. `.ts` sources are never touched by pull, so they're not
- * listed. Empty when there is no state (nothing tracked, nothing at risk).
- */
 export function dirtyJsFiles(dir: string): string[] {
   const state = readState(dir);
   if (!state) return [];
@@ -102,7 +68,6 @@ export function dirtyJsFiles(dir: string): string[] {
   return dirty;
 }
 
-/** All workflow folders under root (dirs containing a .decanter.json). */
 export function listWorkflowDirs(root: string): string[] {
   const found: string[] = [];
   if (!existsSync(root)) return found;
@@ -116,7 +81,7 @@ export function listWorkflowDirs(root: string): string[] {
       continue;
     }
     if (entries.some((e) => e.isFile() && e.name === STATE_FILE)) {
-      found.push(dir); // workflow folders don't nest
+      found.push(dir);
       continue;
     }
     for (const e of entries) {
@@ -126,32 +91,14 @@ export function listWorkflowDirs(root: string): string[] {
   return found.sort();
 }
 
-/** One pulled workflow as addressable from the CLI (Plan 11 name resolution). */
 export interface WorkflowRef {
   id: string;
   dir: string;
-  /** Display name: `.decanter.json.name`, then workflow.json's `name`, then the folder name. */
   name: string;
-  /** Every name the ref answers to (workflow name + folder basename), deduped. */
   names: string[];
-  /**
-   * Last local sync (pull **or** push), as `.decanter.json`'s mtime in ms —
-   * the picker's recency order (Plan 29). Deliberately *not* a stored field:
-   * every sync rewrites this file unconditionally, but a no-op sync rewrites it
-   * byte-identically, so git sees no diff and the auto-commit stays a real
-   * no-op. A committed `lastSyncedAt` would change on every sync and turn
-   * no-op syncs into churn. Known limitation: a fresh clone stamps every state
-   * file with the checkout time, so ordering degrades to the name tie-break
-   * until the first local sync — fine, since this is a *local-activity* signal.
-   */
   syncedAt: number;
 }
 
-/**
- * All pulled workflows with their addressable names. A corrupt or missing
- * state file only skips its own folder (warned via `log`), same as
- * findWorkflowDir.
- */
 export function listWorkflowRefs(root: string, log?: Log): WorkflowRef[] {
   const refs: WorkflowRef[] = [];
   for (const dir of listWorkflowDirs(root)) {
@@ -164,36 +111,24 @@ export function listWorkflowRefs(root: string, log?: Log): WorkflowRef[] {
     }
     if (!state) continue;
     const folderName = path.basename(dir);
-    // Prefer the cached display name (Plan 27), then workflow.json, then the
-    // folder — so a missing/corrupt workflow.json still resolves by name.
     let wfName = state.name;
     if (wfName === undefined) {
       try {
         wfName = (JSON.parse(readFileSync(path.join(dir, "workflow.json"), "utf8")) as { name?: string }).name;
       } catch {
-        // no or unparsable workflow.json — the folder name still addresses it
       }
     }
     const names = [...new Set([wfName, folderName].filter((n): n is string => typeof n === "string" && n !== ""))];
-    // The state file is known to exist (listWorkflowDirs found it, readState
-    // parsed it); a racing delete still shouldn't take the listing down.
     let syncedAt = 0;
     try {
       syncedAt = statSync(path.join(dir, STATE_FILE)).mtimeMs;
     } catch {
-      // unreadable mtime only costs this ref its recency rank
     }
     refs.push({ id: state.workflowId, dir, name: wfName ?? folderName, names, syncedAt });
   }
   return refs;
 }
 
-/**
- * Match a CLI workflow argument against candidates: exact id → exact name
- * (case-insensitive) → unique name prefix. Several matches in a tier throw,
- * listing the candidates; no match returns null (never a prompt — ambiguity
- * must stay script- and LLM-safe).
- */
 export function matchWorkflowRef<T extends { id: string; names: string[] }>(candidates: T[], ref: string): T | null {
   const byId = candidates.find((c) => c.id === ref);
   if (byId) return byId;
@@ -210,16 +145,10 @@ export function matchWorkflowRef<T extends { id: string; names: string[] }>(cand
   return null;
 }
 
-/** True when a ref could plausibly be a raw workflow id (opaque alphanumeric token). */
 export function looksLikeWorkflowId(ref: string): boolean {
   return /^[A-Za-z0-9_-]+$/.test(ref);
 }
 
-/**
- * Find the workflow folder for an id by scanning .decanter.json files.
- * A corrupt state file only skips its own folder (warned via `log`) — it must
- * not take down commands for every other workflow.
- */
 export function findWorkflowDir(root: string, workflowId: string, log?: Log): string | null {
   for (const dir of listWorkflowDirs(root)) {
     try {

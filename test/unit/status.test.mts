@@ -1,8 +1,3 @@
-// Regression tests for the per-node sync ladder (lib/status.mts) — the facts
-// `diff` renders and `preflight` scores. Both bugs below were reported from a
-// real 0.10.0 project mid `.js`→`.ts` conversion: the ladder manufactured a
-// CONFLICT out of state `push` itself considers pushable, and it judged the
-// conversion against a file map `push`/`pull` had already moved on from.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -21,7 +16,6 @@ const remoteWorkflow = (jsCode: string): Workflow => ({
   ],
 });
 
-/** A pulled workflow folder: state + snapshot + whichever node files are given. */
 function seed(root: string, state: DecanterState, files: Record<string, string>, placeholder: string): string {
   const dir = path.join(root, "order-sync");
   mkdirSync(path.join(dir, "code"), { recursive: true });
@@ -39,11 +33,6 @@ describe("computeSyncFacts — the parity/drift ladder", () => {
     tmp = undefined;
   });
 
-  // push's `codeDrift` (lib/push.mts) relaxes drift when there is no baseline:
-  // "a first sync for that node has nothing to protect". The reporting ladder
-  // did not, so `diff` said CONFLICT and `preflight` failed its drift gate on
-  // state that `push` accepts WITHOUT `--force` — and `--force` is exactly what
-  // the scaffolded agent permissions deny. The two must agree.
   it("does not manufacture a CONFLICT when the node has no baseline hash", async () => {
     tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-status-"));
     const dir = seed(
@@ -57,11 +46,6 @@ describe("computeSyncFacts — the parity/drift ladder", () => {
     assert.notEqual(node.state, "conflict", "no baseline means nothing is known to have moved remotely — push treats it as pushable, so the ladder must not call it a conflict");
   });
 
-  // The `//@file:` placeholder is the sanctioned way to re-point a node's source
-  // file (a `.js`→`.ts` conversion). push and pull both adopt it via
-  // `reconcileFileMapFromSnapshot` before doing anything; the read side did not,
-  // so it looked up the deleted `.js` and reported "local file … missing" —
-  // reading as data loss for a conversion that push completes happily.
   it("honors a re-pointed //@file: placeholder (.js → .ts conversion)", async () => {
     tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-status-"));
     // The reported shape: the remote still holds the PRE-conversion `.js`
@@ -73,7 +57,7 @@ describe("computeSyncFacts — the parity/drift ladder", () => {
     const dir = seed(
       tmp,
       { workflowId: "wf1", name: "Order Sync", nodes: { c: { file: "code/compute.js", lastPushedHash: sha256(remoteBody), name: "Compute" } } },
-      { "code/compute.ts": remoteBody }, // the .js is gone; the .ts carries the source
+      { "code/compute.ts": remoteBody },
       "code/compute.ts",
     );
     const facts = await computeSyncFacts(remoteWorkflow(remoteBody), dir);
@@ -82,10 +66,6 @@ describe("computeSyncFacts — the parity/drift ladder", () => {
     assert.equal(node.state, "push-pending", "the compiled .ts differs from the un-compiled remote body: local is ahead, nothing is missing");
   });
 
-  // Plan 24: a .js node that imports is bundled on push, so the read side
-  // must compare the bundle — not the raw source — against the remote body.
-  // Otherwise every bundled .js reads "push pending" forever, and an edit to
-  // the shared helper it imports is invisible.
   it("reads a bundled .js against its compiled bundle, helper edits included", async () => {
     tmp = mkdtempSync(path.join(os.tmpdir(), "decanter-status-"));
     writeFileSync(path.join(tmp, "decanter.config.json"), JSON.stringify({ root: ".", workflows: [] }));
@@ -98,7 +78,6 @@ describe("computeSyncFacts — the parity/drift ladder", () => {
       { "code/compute.js": src },
       "code/compute.js",
     );
-    // what push wrote: the bundle, behind its line-1 marker
     const { jsCode, hash } = withMarker(await compileNode(path.join(dir, "code", "compute.js")), { sourcePath: "order-sync/code/compute.js" });
     const state: DecanterState = { workflowId: "wf1", name: "Order Sync", nodes: { c: { file: "code/compute.js", lastPushedHash: hash, name: "Compute" } } };
     writeFileSync(path.join(dir, ".decanter.json"), JSON.stringify(state, null, 2));

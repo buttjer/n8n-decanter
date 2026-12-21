@@ -1,11 +1,3 @@
-// The `test` verb (Plan 33 Task 5): an instance-side pinned-data run over
-// MCP `test_workflow` — the recommended runtime check. The instance's real
-// engine (instance-exact version, community nodes included) executes the
-// DRAFT: trigger/credentialed/HTTP nodes are pinned from a local capture or
-// committed mock (the same classification the local-engine replay uses), logic nodes run
-// for real, and each pure node's output is diffed client-side against the
-// capture (exit 1 on divergence). `preflight --simulate` remains the offline/pre-push/
-// CI sibling — see docs/concepts for the taxonomy.
 import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { EXECUTIONS_DIR } from "./executions.mts";
@@ -18,81 +10,37 @@ import type { DecanterConfig, Log, Workflow } from "./types.mts";
 import { isJsCodeNode, publicationState, sha256, splitMarker } from "./util.mts";
 import { type DanglingRef, danglingNodeRefs, describeDanglingRefs } from "./validate.mts";
 
-/**
- * Crash-safe pre-test draft snapshot, written before a test-triggered push
- * and kept until the user decides keep/restore. Lives inside the
- * self-gitignored `executions/` dir, so it never lands in git.
- */
 const SNAPSHOT_FILE = `${EXECUTIONS_DIR}/.test-snapshot.json`;
 
 interface DraftSnapshot {
   versionId?: string;
-  /** node name → byte-exact jsCode at snapshot time. */
   jsCode: Record<string, string>;
 }
 
-/**
- * Item-level coverage of one instance run (Plan 66): of the nodes that were NOT
- * pinned — the ones the run actually executed — how many emitted at least one
- * item, and which emitted none. A pinned node is excluded because its items are
- * the input we handed n8n, not evidence the workflow produced anything.
- */
 export interface NodeCoverage {
-  /** Enabled, unpinned nodes — the denominator. */
   total: number;
-  /** How many of them emitted ≥1 item on their first run. */
   emitted: number;
-  /** Names of the rest — emitted nothing, or never ran at all. */
   empty: string[];
 }
 
-/** What `test` reports (also emitted verbatim with --json). */
 export interface TestReport {
-  /** The capture/mock ref the pins came from. */
   source: string;
-  /** Instance-side execution id of the test run (null when the run never started). */
   executionId: string | null;
-  /** `test_workflow`'s status (success/error/…). */
   status: string;
   error?: string;
-  /** Nodes pinned from the capture (trigger + network + credentialed). */
   pinned: string[];
-  /**
-   * True when the source scenario carries any non-`capture` (authored/scaffolded)
-   * pins (Plan 37): the run proves **executability, not output correctness** — no
-   * per-node diff is asserted and `ok` reflects only that the instance run succeeded.
-   */
   syntheticPins: boolean;
-  /** Per-node provenance of the source's pins (`capture`/`authored`/`scaffolded`). */
   provenance: Record<string, Provenance>;
-  /** Per-pure-node diffs of the instance run vs the capture (only `capture`-provenance nodes are asserted). */
   diffs: NodeDiff[];
   divergent: string[];
-  /**
-   * What the run actually MOVED, over the nodes that ran for real (Plan 66):
-   * every enabled, unpinned node, split by whether it emitted an item. n8n
-   * reports `success` for a run in which each of them emitted nothing — a
-   * report that says only "success" is then describing a workflow that did no
-   * work. Absent when the run never produced an execution to read.
-   */
   coverage?: NodeCoverage;
-  /** What was tested: the local code (pushed to the draft first) or the draft as-is. */
   tested: "local (pushed to the draft)" | "draft as-is";
-  /** True when local code differs from the draft that was tested (non-TTY note). */
   localDiffersFromTested: boolean;
   restored?: boolean;
-  /** True when a loop driver ran — the diff covers only each node's first iteration. */
   firstIterationOnly?: boolean;
   ok: boolean;
 }
 
-/**
- * Build the pinData map for `test_workflow` from a capture: every non-pure,
- * non-loop-driver, enabled node with captured output gets pinned (the same
- * split the local-engine replay uses — triggers/network/credentialed nodes must not run
- * for real). Nodes without captured data are GAPS and abort — an unpinned
- * network node would execute against the real world. Exported for tests.
- */
 export function buildTestPins(wf: Workflow, runData: RunData, ref: string, source: SimSource): { pinData: Record<string, RunItem[]>; pinned: string[] } {
   const pinData: Record<string, RunItem[]> = {};
   const gaps: string[] = [];
@@ -106,10 +54,6 @@ export function buildTestPins(wf: Workflow, runData: RunData, ref: string, sourc
     pinData[node.name] = items;
   }
   if (gaps.length > 0) {
-    // The old hint said "scenario create", which REFUSED an existing scenario —
-    // a dead end for exactly the case that reaches here (Plan 65). `--extend`
-    // adds these nodes to the scenario that was rejected; a raw capture still
-    // needs promoting first.
     const fix = source === "scenario"
       ? `n8n-decanter scenario create <workflow> "${ref}" --extend`
       : `n8n-decanter scenario create <workflow> --execution ${ref}`;
@@ -122,15 +66,6 @@ export function buildTestPins(wf: Workflow, runData: RunData, ref: string, sourc
   return { pinData, pinned: Object.keys(pinData) };
 }
 
-/**
- * Item-level coverage of an instance run (Plan 66). Counts only nodes the run
- * actually **executed** — enabled and unpinned — because a pinned node's items
- * are the input we supplied, so counting them would let a run where nothing
- * downstream fired still look busy. Emission is judged across **every** output
- * (`populatedOutputs`), not `main[0]`: a node that routed everything down its
- * second branch did emit, and reporting otherwise would repeat the very
- * truncation this plan is about. Exported for tests.
- */
 export function coverageOf(wf: Workflow, pinned: Set<string>, ranData: RunData): NodeCoverage {
   const empty: string[] = [];
   let total = 0;
@@ -139,23 +74,15 @@ export function coverageOf(wf: Workflow, pinned: Set<string>, ranData: RunData):
     if (node.disabled === true || pinned.has(node.name)) continue;
     total++;
     if (populatedOutputs(ranData[node.name]).length > 0) emitted++;
-    else empty.push(node.name); // emitted nothing, or never ran at all
+    else empty.push(node.name);
   }
   return { total, emitted, empty };
 }
 
-/**
- * True when the run executed nodes and **none** of them emitted an item — the
- * case n8n still calls `success` and the report used to repeat verbatim. A
- * workflow whose every unpinned node is empty moved no data at all, so nothing
- * about it was demonstrated. `total === 0` (everything was pinned) is not this:
- * there was nothing to emit.
- */
 function provedNothing(coverage: NodeCoverage | undefined): boolean {
   return coverage !== undefined && coverage.total > 0 && coverage.emitted === 0;
 }
 
-/** True when any tracked node's local build differs from the remote draft body. */
 async function localDiffersFromDraft(dir: string, remote: Workflow, log: Log): Promise<boolean> {
   const state = readState(dir);
   if (!state) return false;
@@ -164,16 +91,12 @@ async function localDiffersFromDraft(dir: string, remote: Workflow, log: Log): P
     const node = byId.get(nodeId);
     if (!node || !isJsCodeNode(node)) continue;
     if (!existsSync(path.join(dir, ns.file))) continue;
-    // quiet: this compile only COMPARES hashes. If the answer leads to a
-    // push, pushWorkflow's guard tier prints the advisory findings once —
-    // emitting here too would double them (Plan 79 task 7 de-dup).
     const { hash } = await buildNodeCode(dir, ns.file, log, { quietImportWarnings: true });
     if (hash !== sha256(splitMarker(node.parameters.jsCode).body)) return true;
   }
   return false;
 }
 
-/** The draft-tip wording for the "test what's on n8n now" choice. */
 function draftWording(wf: Workflow): string {
   if (publicationState(wf) === "published" && wf.versionId === wf.activeVersionId) return "the live workflow";
   return "the current n8n draft";
@@ -226,8 +149,6 @@ async function restoreDraft(mcp: McpClient, dir: string, id: string, snapshot: D
     log.ok(`wrote the pre-test code back to the draft (${ops.length} node${ops.length === 1 ? "" : "s"})`);
     restored = true;
   }
-  // re-baseline: lastPushedHash = the restored remote, so local edits read
-  // as "pending push" instead of a manufactured conflict
   const confirmed = await getWorkflowDetails(mcp, id);
   const state = readState(dir);
   if (state) {
@@ -241,39 +162,13 @@ async function restoreDraft(mcp: McpClient, dir: string, id: string, snapshot: D
   return restored;
 }
 
-/**
- * `test <workflow>` — the full flow: pre-check (drift + publication state +
- * byte-exact draft snapshot), the TTY what-to-test choice (local code =
- * draft push first, drift-guarded, never activates; or the draft as-is),
- * the pinned `test_workflow` run, the client-side diff, and — when a push
- * happened — the keep/restore choice. Non-TTY runs NEVER mutate: they test
- * the draft tip as-is and say so when local differs (choices are verb
- * composition: `push` first). The live version is never affected either
- * way — `test_workflow` runs the draft.
- */
-/** What `test` reports when it runs nothing (Plan 64 task 3b). */
 export interface StaticReport {
   id: string;
   name: string;
-  /** Dangling `$('…')` refs on the instance's DRAFT — the thing publish would go live with. */
   dangling: DanglingRef[];
   ok: boolean;
 }
 
-/**
- * `test <workflow>` with no `--scenario`/`--execution`: grade the instance's
- * draft **statically** and execute nothing (Plan 64 task 3b).
- *
- * This is the cheap tier of what `test` already is. Plan 60 assigned the
- * subjects — `preflight` grades local files, `test` grades the instance's draft
- * — so the static check of a remote draft belongs here rather than in preflight.
- * It is also what `publish` gates on, via the same `danglingNodeRefs` scan, so
- * the two can never disagree.
- *
- * Deliberately NOT a fallback to "the latest capture": that made a bare `test`
- * execute for real against the instance, steered by the contents of a gitignored
- * directory. Executing now requires saying so.
- */
 export async function runStaticTest(mcp: McpClient, id: string, log: Log): Promise<StaticReport> {
   const remote = await getWorkflowDetails(mcp, id);
   const dangling = danglingNodeRefs(remote.nodes);
@@ -296,21 +191,12 @@ export async function runTest(
   { ref, source, trigger }: { ref: string; source: SimSource; trigger?: string },
   log: Log,
 ): Promise<TestReport> {
-  // Plan 60 removed `neverMutate`: preflight was its only caller, and preflight
-  // no longer runs `test` at all. `test` is now unambiguously a verb you run
-  // yourself, after `push` — a TTY gets the choice, a pipe/CI never mutates.
   const interactive = process.stdin.isTTY === true && process.stdout.isTTY === true;
   const { exec, runData } = readCapture(dir, ref, source);
-  // Provenance (Plan 37): a scenario with any authored/scaffolded node proves
-  // executability only — the diff below asserts capture-provenance nodes
-  // exclusively and divergence never fails a synthetic run.
   const provenance = scenarioProvenance(exec);
   const syntheticPins = source === "scenario" && scenarioIsSynthetic(exec);
 
-  // 1) pre-check read: publication state + the byte-exact draft snapshot
   let remote = await getWorkflowDetails(mcp, id);
-  // Never fire a real run at a draft we already know is broken (Plan 64): a
-  // dangling $('…') fails at run time anyway, and the run has real side effects.
   const dangling = danglingNodeRefs(remote.nodes);
   if (dangling.length > 0) {
     throw new Error(
@@ -320,16 +206,9 @@ export async function runTest(
   const snapshot = snapshotOf(remote);
   const differs = await localDiffersFromDraft(dir, remote, log);
 
-  // 1b) build the pins NOW, before any push — a pin gap must abort BEFORE we
-  // mutate the draft (a jsCode push changes no node's name/type/disabled, so
-  // the pin set is identical after a push; computing it here is authoritative
-  // and keeps the "abort before anything runs" guarantee on the TTY path too).
   const { pinData, pinned } = buildTestPins(remote, runData, ref, source);
-  // a multi-batch loop runs fully on the real engine, but the client-side
-  // diff below only compares each node's FIRST run — flag that honestly
   const hasLoop = remote.nodes.some((n) => n.disabled !== true && isLoopDriver(n));
 
-  // 2) what to test — a TTY choice, a non-TTY statement
   let pushed = false;
   const pushedHashes = new Map<string, string>();
   if (differs && interactive) {
@@ -342,15 +221,12 @@ export async function runTest(
       } finally {
         rl.close();
       }
-    } // unpublished → no prompt: pushing a draft nobody runs is the obvious intent
+    }
     if (pushLocal) {
       const snapFile = path.join(dir, SNAPSHOT_FILE);
       mkdirSync(path.dirname(snapFile), { recursive: true });
-      // the executions/ dir may not exist yet (e.g. a --mock run never fetched
-      // one) — self-ignore it so the snapshot's inline jsCode can't be
-      // git-committed by the push auto-commit below (same `*` the fetch writes)
       writeFileSync(path.join(dir, EXECUTIONS_DIR, ".gitignore"), "*\n");
-      writeFileSync(snapFile, JSON.stringify(snapshot, null, 2) + "\n"); // crash-safe: survives until the keep/restore decision
+      writeFileSync(snapFile, JSON.stringify(snapshot, null, 2) + "\n");
       await pushWorkflow(mcp, config.root, id, { commitOnPush: config.commitOnPush }, log);
       pushed = true;
       remote = await getWorkflowDetails(mcp, id);
@@ -360,7 +236,6 @@ export async function runTest(
     }
   }
 
-  // 3) run + diff — the draft tip, whatever it now is (pins fixed in 1b)
   log.info(`testing ${pushed ? "your local code (pushed to the draft)" : draftWording(remote)} on the instance — ${pinned.length} node(s) pinned from ${source} ${ref}`);
   const result = await mcp.callTool<{ executionId: string | null; status: string; error?: string }>("test_workflow", {
     workflowId: id,
@@ -380,16 +255,15 @@ export async function runTest(
     coverage = coverageOf(remote, new Set(pinned), ranData);
     for (const node of remote.nodes) {
       if (node.disabled === true || !isPureNode(node)) continue;
-      if ((provenance.get(node.name) ?? "capture") !== "capture") continue; // only assert capture-provenance nodes
+      if ((provenance.get(node.name) ?? "capture") !== "capture") continue;
       const expected = firstRunItems(runData[node.name]);
-      if (expected === undefined) continue; // didn't run in the capture — nothing to compare
+      if (expected === undefined) continue;
       const actual = firstRunItems(ranData[node.name]) ?? [];
       diffs.push({ node: node.name, equal: diffItems(expected, actual), expected: expected.map((i) => i.json), actual: actual.map((i) => i.json) });
     }
   }
   const divergent = diffs.filter((d) => !d.equal).map((d) => d.node);
 
-  // 4) pushed? offer restore (TTY only — non-TTY never pushed)
   let restored: boolean | undefined;
   if (pushed) {
     const rl = createPrompt();
@@ -419,20 +293,10 @@ export async function runTest(
     localDiffersFromTested: differs && !pushed,
     restored,
     firstIterationOnly: hasLoop,
-    // synthetic pins prove executability only — divergence is informational, not
-    // a fail. But "executable" has to mean something: a run in which not one
-    // unpinned node emitted an item demonstrated nothing at all, so it is NOT ok
-    // (Plan 66). Partial emptiness only warns — a filter that legitimately drops
-    // every item is a passing workflow, not a broken one.
     ok: result.status === "success" && (syntheticPins || divergent.length === 0) && !provedNothing(coverage),
   };
 }
 
-/**
- * The coverage line (Plan 66): what the run moved, not just that it finished.
- * Silent when everything was pinned — there was nothing left to execute, so
- * "0/0 emitted" would read as a problem where there is none.
- */
 function printCoverage(coverage: NodeCoverage | undefined, log: Log): void {
   if (coverage === undefined || coverage.total === 0) return;
   const line = `coverage: ${coverage.emitted}/${coverage.total} unpinned node(s) emitted items`;
@@ -440,7 +304,6 @@ function printCoverage(coverage: NodeCoverage | undefined, log: Log): void {
   else log.warn(`${line} — ${coverage.empty.length} emitted none: ${coverage.empty.join(", ")}`);
 }
 
-/** Human-readable report — mirrors the local-engine replay's output style. */
 export function printTestReport(r: TestReport, log: Log): void {
   if (r.status !== "success") {
     log.error(`instance test run failed: ${r.error ?? r.status}${r.executionId !== null ? ` (execution ${r.executionId})` : ""}`);

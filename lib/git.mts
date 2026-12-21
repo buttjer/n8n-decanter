@@ -6,7 +6,6 @@ import type { Log } from "./types.mts";
 
 const execFile = promisify(execFileCb);
 
-/** True when `dir` sits inside a git work tree (the live-mirror safety-net gate). */
 export async function isGitRepo(dir: string): Promise<boolean> {
   try {
     await execFile("git", ["-C", dir, "rev-parse", "--is-inside-work-tree"]);
@@ -16,18 +15,8 @@ export async function isGitRepo(dir: string): Promise<boolean> {
   }
 }
 
-/** Outcome of a commit attempt; "failed" covers no-git and not-a-repo too. */
 export type CommitResult = "committed" | "clean" | "failed";
 
-/**
- * Best-effort git commit of one workflow folder after a successful sync.
- * Never fails the sync: no git / not a repo / mid-merge all degrade to a
- * warning ("failed"); a tree with nothing to commit reports "clean". The
- * commit is pathspec-scoped to the folder, so staged-but-unrelated changes
- * elsewhere in the repo stay untouched and unstaged. `extraPaths` (relative
- * to dir) covers a renamed-away old folder, whose deletions live outside the
- * new folder's pathspec.
- */
 export async function commitWorkflowDir(dir: string, message: string, log: Log, extraPaths: string[] = []): Promise<CommitResult> {
   try {
     await execFile("git", ["-C", dir, "rev-parse", "--is-inside-work-tree"]);
@@ -45,7 +34,7 @@ export async function commitWorkflowDir(dir: string, message: string, log: Log, 
     }
     await execFile("git", ["-C", dir, "add", "-A", "--", ...spec]);
     const { stdout } = await execFile("git", ["-C", dir, "status", "--porcelain", "--", ...spec]);
-    if (stdout.trim() === "") return "clean"; // nothing changed under this folder
+    if (stdout.trim() === "") return "clean";
     await execFile("git", ["-C", dir, "commit", "-m", message, "--", ...spec]);
     log.info(`committed: ${message}`);
     return "committed";
@@ -57,26 +46,6 @@ export async function commitWorkflowDir(dir: string, message: string, log: Log, 
   }
 }
 
-/**
- * Short HEAD sha for the provenance line (Plan 84), `+dirty` when anything
- * under `dir` is uncommitted. `null` outside a repo, on an unborn branch, or
- * when git is missing — the marker line simply drops the field.
- *
- * Two things about the value are deliberately imprecise, and the imprecision
- * runs the safe way:
- *
- * - **HEAD is the commit BEFORE the one that will contain the pushed source.**
- *   `commitWorkflowDir` runs *after* the MCP write (lib/push.mts), so at build
- *   time the source is still working-tree state. Rendering `ca3c201+dirty`
- *   says exactly that, and honestly. (Moving the auto-commit ahead of the
- *   write was rejected: it would leave a commit claiming a push that failed.)
- * - **The dirty check is scoped to the whole sync dir**, not to this node's
- *   own inputs. A bundled node pulls in helpers from anywhere in the sync dir
- *   (Plan 79), and esbuild's input list is not plumbed out here — so an
- *   unrelated edit elsewhere in the dir also reads as dirty. That over-reports
- *   rather than under-reports, which is the side that cannot mislead someone
- *   trying to reproduce the artifact from the named commit.
- */
 export async function headCommit(dir: string): Promise<string | null> {
   try {
     const { stdout } = await execFile("git", ["-C", dir, "rev-parse", "--short", "HEAD"]);
@@ -88,8 +57,6 @@ export async function headCommit(dir: string): Promise<string | null> {
     return null;
   }
 }
-
-// ---------- linked worktrees ----------
 
 /**
  * The main checkout's twin of `dir`, or `null` when `dir` is not inside a
@@ -117,20 +84,19 @@ export function mainCheckoutTwin(dir: string): string | null {
   let root = resolved;
   while (!existsSync(path.join(root, ".git"))) {
     const parent = path.dirname(root);
-    if (parent === root) return null; // walked to the filesystem root, no repo
+    if (parent === root) return null;
     root = parent;
   }
   const dotGit = path.join(root, ".git");
-  // A directory means the main checkout itself (or a plain clone) — no twin.
   if (statSync(dotGit, { throwIfNoEntry: false })?.isFile() !== true) return null;
   const pointer = readFileSync(dotGit, "utf8").trim();
   if (!pointer.startsWith("gitdir:")) return null;
   const gitdir = path.resolve(root, pointer.slice("gitdir:".length).trim());
-  if (path.basename(path.dirname(gitdir)) !== "worktrees") return null; // submodule
+  if (path.basename(path.dirname(gitdir)) !== "worktrees") return null;
   const commonFile = path.join(gitdir, "commondir");
   const common = existsSync(commonFile)
     ? path.resolve(gitdir, readFileSync(commonFile, "utf8").trim())
-    : path.resolve(gitdir, "..", ".."); // every git writes commondir; belt and braces
+    : path.resolve(gitdir, "..", "..");
   const twin = path.join(path.dirname(common), path.relative(root, resolved));
   return twin === resolved ? null : twin;
 }

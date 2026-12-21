@@ -1,4 +1,3 @@
-// Unit tests for the offline bits of lib/datatables.mts (slug + clean).
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
